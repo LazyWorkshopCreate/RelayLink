@@ -2,6 +2,40 @@ using System.Text.Json.Serialization;
 
 namespace RelayLink.Protocol;
 
+public static class PeerRoutingPolicies
+{
+    public const string RelayOnly = "relayOnly";
+    public const string PreferDirect = "preferDirect";
+
+    public static bool IsValid(string? policy) => policy is RelayOnly or PreferDirect;
+}
+
+public static class PeerDirectModes
+{
+    public const string QuicEncrypted = "quic_encrypted";
+    public const string TcpPlaintext = "tcp_plaintext";
+}
+
+public static class PeerTransportPaths
+{
+    public const string Relay = "relay";
+    public const string DirectQuic = "direct_quic";
+    public const string DirectTcp = "direct_tcp";
+}
+
+public sealed record PeerDirectPolicySnapshot(
+    IReadOnlyList<string> AllowedCidrs,
+    IReadOnlyList<string> AllowedPortRanges,
+    int ProbeTimeoutMs,
+    int LeaseDurationSeconds,
+    int LeaseRenewIntervalSeconds,
+    IReadOnlyList<string> StunServers,
+    int MaxProbesPerMinutePerPeer,
+    int MaxConcurrentProbesPerPeer,
+    int MaxProbesPerMinutePerDestIp,
+    int MaxConcurrentProbesPerDestIp,
+    int MaxUnauthenticatedPlaintextTcpAccepts);
+
 public sealed record RegisterMessage(string ClientId, string Secret, string AgentVersion, string? E2eCertificateSha256 = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -12,6 +46,10 @@ public sealed record RegisterMessage(string ClientId, string Secret, string Agen
     public bool UpdateCapability { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public AgentPlatformDescriptor? Platform { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PeerDirectQuicReady { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PeerDirectPlainTcpReady { get; init; }
 }
 public sealed record RegisterAcceptedMessage(Guid SessionId, string ConfigVersion, ClientConfigSnapshot Config, int HeartbeatIntervalSeconds, int HeartbeatTimeoutSeconds)
 {
@@ -26,6 +64,12 @@ public sealed record RegisterAcceptedMessage(Guid SessionId, string ConfigVersio
     public string? ServerVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? UpdateServiceState { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PeerDirectQuicReady { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PeerDirectPlainTcpReady { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PeerDirectPolicySnapshot? PeerDirectPolicy { get; init; }
 }
 public sealed record ConfigAckMessage(Guid SessionId, string ConfigVersion);
 public sealed record ConfigUpdateMessage(Guid SessionId, string ConfigVersion, ClientConfigSnapshot Config);
@@ -87,6 +131,8 @@ public sealed record OutboundMappingSnapshot(string MappingId, bool Enabled, str
     public bool? EndToEndEncryptionEnabled { get; init; }
     public string TransportProtocol { get; init; } = "tcp";
     public int UdpIdleTimeoutSeconds { get; init; } = 60;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeerRoutingPolicy { get; init; }
 }
 public sealed record PeerMappingAddress(string MappingId, string LocalAddress, int LocalPort);
 public sealed record PeerMappingStatusMessage(Guid SessionId, string ConfigVersion, IReadOnlyList<PeerMappingAddress> Addresses);
@@ -107,4 +153,32 @@ public sealed record ChannelSnapshot(
     public bool AuthorizedClientsOnly { get; init; }
     public bool EndToEndEncryptionEnabled { get; init; } = true;
     public string? AccessSecret { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeerRoutingPolicy { get; init; }
 }
+
+public sealed record PeerDirectCandidate(string Address, int Port, string Kind, string Transport);
+public sealed record PeerDirectStartMessage(
+    PeerRelayBinding Binding,
+    int AttemptSeq,
+    string DirectMode,
+    string ServerChallenge,
+    int ProbeTimeoutMs,
+    int LeaseDurationSeconds,
+    int LeaseRenewIntervalSeconds,
+    string? EphemeralBindKey = null,
+    string? TargetCertificateSha256 = null)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? RequestId { get; init; }
+}
+public sealed record PeerDirectCandidatesMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, IReadOnlyList<PeerDirectCandidate> Candidates);
+public sealed record PeerDirectReadyMessage(PeerRelayBinding Binding, int AttemptSeq, string HandshakeId, string DirectPath);
+public sealed record PeerDirectLeaseGrantMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, Guid LeaseId, int LeaseDurationMs, string ServerNonce, bool IsRenewal = false);
+public sealed record PeerDirectPrepareMessage(PeerRelayBinding Binding, int AttemptSeq, string HandshakeId, Guid PreparationId);
+public sealed record PeerDirectTargetReadyMessage(PeerRelayBinding Binding, int AttemptSeq, string HandshakeId, Guid? PreparationId = null);
+public sealed record PeerDirectCancelMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, string ReasonCode, bool AuthFailed = false);
+public sealed record PeerDirectCancelAckMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, bool TargetDialed = false);
+public sealed record PeerDirectLeaseRenewMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, Guid LeaseId, long BytesToTarget, long BytesToCaller, long ReportSeq);
+public sealed record PeerDirectRevokeMessage(Guid ConnectionId, Guid AttemptId, string ReasonCode);
+public sealed record PeerDirectClosedMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, string ReasonCode, long BytesToTarget, long BytesToCaller, long ReportSeq);

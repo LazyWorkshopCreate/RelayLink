@@ -400,6 +400,7 @@ public static class AutomationEndpoints
                 maxConnections = channel.MaxConnections,
                 authorizedClientsOnly = channel.AuthorizedClientsOnly,
                 endToEndEncryptionEnabled = channel.EndToEndEncryptionEnabled,
+                peerRoutingPolicy = channel.PeerRoutingPolicy,
                 tags = channel.Tags
             }));
         });
@@ -485,6 +486,7 @@ public static class AutomationEndpoints
                 TransportProtocol = existing.TransportProtocol,
                 AuthorizedClientsOnly = existing.AuthorizedClientsOnly,
                 EndToEndEncryptionEnabled = existing.EndToEndEncryptionEnabled,
+                PeerRoutingPolicy = existing.PeerRoutingPolicy,
                 AccessSecret = existing.AccessSecret,
                 SecurityGroupId = existing.SecurityGroupId,
                 Tags = patch.Tags ?? existing.Tags,

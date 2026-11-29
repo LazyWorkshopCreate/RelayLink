@@ -28,6 +28,7 @@ type Channel = {
     enabled: boolean;
     authorizedClientsOnly: boolean;
     endToEndEncryptionEnabled: boolean;
+    peerRoutingPolicy?: "relayOnly" | "preferDirect";
     targetHost: string;
     targetPort: number;
     applicationProtocol?: "raw" | "http";
@@ -38,6 +39,7 @@ type Channel = {
 };
 type Mapping = {
     endToEndEncryptionEnabled?: boolean | null;
+    peerRoutingPolicy?: "relayOnly" | "preferDirect";
     mappingId: string;
     enabled: boolean;
     targetClientId: string;
@@ -790,9 +792,16 @@ function App() {
                                                                 </td>
                                                                 <td data-label="访问模式">
                                                                     {channel.authorizedClientsOnly
-                                                                        ? channel.endToEndEncryptionEnabled
-                                                                            ? "授权互访 · 加密中继"
-                                                                            : "授权互访 · 明文中继"
+                                                                        ? `${
+                                                                              channel.endToEndEncryptionEnabled
+                                                                                  ? "授权互访 · 端到端加密"
+                                                                                  : "授权互访 · 明文"
+                                                                          }${
+                                                                              channel.peerRoutingPolicy ===
+                                                                              "preferDirect"
+                                                                                  ? " · 优先直连"
+                                                                                  : ""
+                                                                          }`
                                                                         : "普通代理"}
                                                                     <small>
                                                                         {channel.applicationProtocol ===
@@ -909,11 +918,14 @@ function App() {
                                                                         >
                                                                             {encrypted ===
                                                                             true
-                                                                                ? "加密中继"
+                                                                                ? "端到端加密"
                                                                                 : encrypted ===
                                                                                     false
-                                                                                  ? "明文中继"
+                                                                                  ? "明文"
                                                                                   : "加密状态未知"}
+                                                                            {mapping.peerRoutingPolicy ===
+                                                                                "preferDirect" &&
+                                                                                " · 优先直连"}
                                                                         </small>
                                                                     </td>
                                                                     <td data-label="访问目标">

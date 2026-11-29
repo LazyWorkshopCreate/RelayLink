@@ -41,6 +41,10 @@ public static class JsonProtocolSerializer
             obj.Remove("platform");
             obj.Remove("serverVersion");
             obj.Remove("updateServiceState");
+            obj.Remove("peerDirectQuicReady");
+            obj.Remove("peerDirectPlainTcpReady");
+            obj.Remove("peerDirectPolicy");
+            obj.Remove("peerRoutingPolicy");
             if (version == 3) { obj.Remove("transportProtocol"); obj.Remove("udpIdleTimeoutSeconds"); }
             foreach (var property in obj) RemoveNewFields(property.Value, version);
         }

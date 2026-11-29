@@ -125,6 +125,7 @@ try
     builder.Services.AddSingleton<AuthenticationService>();
     builder.Services.AddSingleton<ServerRuntime>();
     builder.Services.AddSingleton<PendingConnectionRegistry>();
+    builder.Services.AddSingleton<DirectLeaseStore>();
     builder.Services.AddSingleton<PeerRelayRegistry>();
     builder.Services.AddSingleton<MetricsRegistry>();
     builder.Services.AddSingleton<TrafficHistoryService>();
@@ -143,7 +144,11 @@ try
     builder.Services.AddSingleton<AutomationAdminService>();
     builder.Services.AddSingleton<AutomationChangeService>();
     builder.Services.AddSingleton<IdempotencyCache>();
+    // 启动恢复顺序：先占回尚未到期直连租约的配额并标记库态，再启动 AuditService 恢复其余未闭环事件，最后启动到期清理与监听器。
+    builder.Services.AddHostedService<DirectLeaseRecoveryService>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<AuditService>());
+    builder.Services.AddHostedService<DirectLeaseSettlementService>();
+    builder.Services.AddHostedService<StunServerService>();
     if (automationListenerActive)
         builder.Services.AddHostedService<AutomationStartupReconcileService>();
     builder.Services.AddHostedService<TunnelAcceptorService>();
@@ -321,6 +326,8 @@ try
         bytesToCaller = snapshots.Sum(snapshot => snapshot.BytesToCaller),
         peerCiphertextToTarget = snapshots.Sum(snapshot => snapshot.PeerCiphertextToTarget),
         peerCiphertextToCaller = snapshots.Sum(snapshot => snapshot.PeerCiphertextToCaller),
+        peerDirectBytesToTarget = snapshots.Sum(snapshot => snapshot.PeerDirectBytesToTarget),
+        peerDirectBytesToCaller = snapshots.Sum(snapshot => snapshot.PeerDirectBytesToCaller),
         tcpIdleTimeoutSeconds = runtime.Configuration.Server.Limits.TcpIdleTimeoutSeconds,
         halfCloseDrainTimeoutSeconds = runtime.Configuration.Server.Limits.HalfCloseDrainTimeoutSeconds
         });
@@ -360,7 +367,7 @@ try
             channels = client.Channels.Select(channel =>
             {
                 var metric = metrics.For(client.ClientId, channel.ChannelId).Snapshot();
-                return new { channelId = channel.ChannelId, displayName = channel.DisplayName, tags = channel.Tags, listenAddress = channel.ListenAddress, listenPort = channel.ListenPort, securityGroupId = channel.SecurityGroupId, targetHost = channel.TargetHost, targetPort = channel.TargetPort, enabled = channel.Enabled, authorizedClientsOnly = channel.AuthorizedClientsOnly, endToEndEncryptionEnabled = channel.EndToEndEncryptionEnabled, maxConnections = channel.MaxConnections, targetConnectTimeoutSeconds = channel.TargetConnectTimeoutSeconds, applicationProtocol = channel.ApplicationProtocol, httpState = channelSession?.HttpStates.FirstOrDefault(state => state.ChannelId == channel.ChannelId)?.State, entryScheme = channel.Http is null ? null : channel.AuthorizedClientsOnly ? channel.Http.PeerEntryScheme : channel.Http.PublicEntryScheme, transportProtocol = channel.TransportProtocol, udpIdleTimeoutSeconds = channel.UdpIdleTimeoutSeconds, listenerState = proxy.GetListenerState(client.ClientId, channel), peerState = ChannelAvailability.PeerState(client, channel, channelSession, runtime.Configuration.Server.Tunnel.TlsEnabled), available = ChannelAvailability.IsPublicChannelAvailable(channel, channelSession), pendingConnections = channel.AuthorizedClientsOnly ? metric.PeerPendingConnections : metric.PendingConnections, activeConnections = channel.AuthorizedClientsOnly ? metric.PeerActiveConnections : metric.ActiveConnections, acceptedTotal = channel.AuthorizedClientsOnly ? metric.PeerAcceptedTotal : metric.AcceptedTotal, openedTotal = channel.AuthorizedClientsOnly ? metric.PeerOpenedTotal : metric.OpenedTotal, openFailedTotal = channel.AuthorizedClientsOnly ? metric.PeerOpenFailedTotal : metric.OpenFailedTotal, metric.NormalClosedTotal, metric.AbortedTotal, metric.BytesToTarget, metric.BytesToCaller, metric.PeerCiphertextToTarget, metric.PeerCiphertextToCaller, udpDroppedTotal = metric.UdpDroppedTotal, targetLastResult = metric.TargetLastResult?.Result, targetLastResultTimeUtc = metric.TargetLastResult?.TimeUtc };
+                return new { channelId = channel.ChannelId, displayName = channel.DisplayName, tags = channel.Tags, listenAddress = channel.ListenAddress, listenPort = channel.ListenPort, securityGroupId = channel.SecurityGroupId, targetHost = channel.TargetHost, targetPort = channel.TargetPort, enabled = channel.Enabled, authorizedClientsOnly = channel.AuthorizedClientsOnly, endToEndEncryptionEnabled = channel.EndToEndEncryptionEnabled, peerRoutingPolicy = channel.PeerRoutingPolicy, maxConnections = channel.MaxConnections, targetConnectTimeoutSeconds = channel.TargetConnectTimeoutSeconds, applicationProtocol = channel.ApplicationProtocol, httpState = channelSession?.HttpStates.FirstOrDefault(state => state.ChannelId == channel.ChannelId)?.State, entryScheme = channel.Http is null ? null : channel.AuthorizedClientsOnly ? channel.Http.PeerEntryScheme : channel.Http.PublicEntryScheme, transportProtocol = channel.TransportProtocol, udpIdleTimeoutSeconds = channel.UdpIdleTimeoutSeconds, listenerState = proxy.GetListenerState(client.ClientId, channel), peerState = ChannelAvailability.PeerState(client, channel, channelSession, runtime.Configuration.Server.Tunnel.TlsEnabled), available = ChannelAvailability.IsPublicChannelAvailable(channel, channelSession), pendingConnections = channel.AuthorizedClientsOnly ? metric.PeerPendingConnections : metric.PendingConnections, activeConnections = channel.AuthorizedClientsOnly ? metric.PeerActiveConnections : metric.ActiveConnections, acceptedTotal = channel.AuthorizedClientsOnly ? metric.PeerAcceptedTotal : metric.AcceptedTotal, openedTotal = channel.AuthorizedClientsOnly ? metric.PeerOpenedTotal : metric.OpenedTotal, openFailedTotal = channel.AuthorizedClientsOnly ? metric.PeerOpenFailedTotal : metric.OpenFailedTotal, metric.NormalClosedTotal, metric.AbortedTotal, metric.BytesToTarget, metric.BytesToCaller, metric.PeerCiphertextToTarget, metric.PeerCiphertextToCaller, metric.PeerDirectOpenedTotal, metric.PeerDirectBytesToTarget, metric.PeerDirectBytesToCaller, udpDroppedTotal = metric.UdpDroppedTotal, targetLastResult = metric.TargetLastResult?.Result, targetLastResultTimeUtc = metric.TargetLastResult?.TimeUtc };
             }).ToArray()
         });
     });
@@ -470,7 +477,7 @@ try
         try
         {
             var (saved, push) = await editor.UpdateAsync(id, channelId, update, cancellationToken);
-            return Results.Ok(new { channel = new { saved.ChannelId, saved.DisplayName, tags = saved.Tags, saved.Enabled, saved.ListenAddress, saved.ListenPort, saved.TargetHost, saved.TargetPort, saved.MaxConnections, saved.TargetConnectTimeoutSeconds, saved.TransportProtocol, saved.UdpIdleTimeoutSeconds, saved.AuthorizedClientsOnly, saved.EndToEndEncryptionEnabled }, pushedToAgent = push.PushedToAgent, pushFailureReason = push.FailureReason, message = PushMessage(push, "已保存；运行配置变化已下发，tag 变更仅用于列表筛选。", "已保存；客户端离线时将在下次连接获取运行配置，tag 变更仅用于列表筛选。", "已保存，但下发到在线客户端失败；重连后会取得最新配置。tag 变更仅用于列表筛选。") });
+            return Results.Ok(new { channel = new { saved.ChannelId, saved.DisplayName, tags = saved.Tags, saved.Enabled, saved.ListenAddress, saved.ListenPort, saved.TargetHost, saved.TargetPort, saved.MaxConnections, saved.TargetConnectTimeoutSeconds, saved.TransportProtocol, saved.UdpIdleTimeoutSeconds, saved.AuthorizedClientsOnly, saved.EndToEndEncryptionEnabled, saved.PeerRoutingPolicy }, pushedToAgent = push.PushedToAgent, pushFailureReason = push.FailureReason, message = PushMessage(push, "已保存；运行配置变化已下发，tag 变更仅用于列表筛选。", "已保存；客户端离线时将在下次连接获取运行配置，tag 变更仅用于列表筛选。", "已保存，但下发到在线客户端失败；重连后会取得最新配置。tag 变更仅用于列表筛选。") });
         }
         catch (ChannelUpdateException exception) { return Results.BadRequest(new { error = exception.Message }); }
     });
@@ -480,7 +487,7 @@ try
         try
         {
             var (saved, push) = await editor.CreateAsync(id, create, cancellationToken);
-            return Results.Created($"/api/v1/clients/{id}/channels", new { channel = new { saved.ChannelId, saved.DisplayName, tags = saved.Tags, saved.Enabled, saved.ListenAddress, saved.ListenPort, saved.TargetHost, saved.TargetPort, saved.MaxConnections, saved.TargetConnectTimeoutSeconds, saved.TransportProtocol, saved.UdpIdleTimeoutSeconds, saved.AuthorizedClientsOnly, saved.EndToEndEncryptionEnabled }, pushedToAgent = push.PushedToAgent, pushFailureReason = push.FailureReason, message = PushMessage(push, "已新增并下发给在线客户端；服务端监听已更新。", "已新增并更新服务端监听；客户端离线，将在下次连接时下发。", "已新增并更新服务端监听，但下发失败；客户端重连后会取得最新配置。") });
+            return Results.Created($"/api/v1/clients/{id}/channels", new { channel = new { saved.ChannelId, saved.DisplayName, tags = saved.Tags, saved.Enabled, saved.ListenAddress, saved.ListenPort, saved.TargetHost, saved.TargetPort, saved.MaxConnections, saved.TargetConnectTimeoutSeconds, saved.TransportProtocol, saved.UdpIdleTimeoutSeconds, saved.AuthorizedClientsOnly, saved.EndToEndEncryptionEnabled, saved.PeerRoutingPolicy }, pushedToAgent = push.PushedToAgent, pushFailureReason = push.FailureReason, message = PushMessage(push, "已新增并下发给在线客户端；服务端监听已更新。", "已新增并更新服务端监听；客户端离线，将在下次连接时下发。", "已新增并更新服务端监听，但下发失败；客户端重连后会取得最新配置。") });
         }
         catch (ChannelUpdateException exception) { return Results.BadRequest(new { error = exception.Message }); }
     });
@@ -539,7 +546,7 @@ static object MappingView(OutboundMappingConfiguration mapping, LoadedConfigurat
         mapping.MappingId, mapping.Enabled, localAddress = address?.LocalAddress, localPort = address?.LocalPort,
         available = targetClient is { Enabled: true } && ChannelAvailability.IsOutboundMappingAvailable(mapping, address, target, caller, targetSession),
         applicationProtocol = target?.ApplicationProtocol ?? "raw", transportProtocol = target?.TransportProtocol ?? "tcp",
-        endToEndEncryptionEnabled = target?.EndToEndEncryptionEnabled, entryScheme = target?.Http?.PeerEntryScheme,
+        endToEndEncryptionEnabled = target?.EndToEndEncryptionEnabled, peerRoutingPolicy = target?.PeerRoutingPolicy ?? "relayOnly", entryScheme = target?.Http?.PeerEntryScheme,
         accessUrl = address is not null && target?.Http is { } http ? $"{http.PeerEntryScheme}://{http.PeerAuthorityHost}:{address.LocalPort}" : null,
         mapping.TargetClientId, mapping.TargetChannelId
     };
@@ -584,6 +591,7 @@ static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, 
                     enabled = channel.Enabled,
                     authorizedClientsOnly = channel.AuthorizedClientsOnly,
                     endToEndEncryptionEnabled = channel.EndToEndEncryptionEnabled,
+                    peerRoutingPolicy = channel.PeerRoutingPolicy,
                     maxConnections = channel.MaxConnections,
                     targetConnectTimeoutSeconds = channel.TargetConnectTimeoutSeconds,
                     listenerState = proxy.GetListenerState(client.ClientId, channel),
@@ -600,6 +608,9 @@ static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, 
                     metric.BytesToCaller,
                     metric.PeerCiphertextToTarget,
                     metric.PeerCiphertextToCaller,
+                    metric.PeerDirectOpenedTotal,
+                    metric.PeerDirectBytesToTarget,
+                    metric.PeerDirectBytesToCaller,
                     udpDroppedTotal = metric.UdpDroppedTotal,
                     targetLastResult = metric.TargetLastResult?.Result,
                     targetLastResultTimeUtc = metric.TargetLastResult?.TimeUtc
@@ -646,6 +657,8 @@ static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, 
         bytesToCaller = channelMetrics.Sum(snapshot => snapshot.BytesToCaller),
         peerCiphertextToTarget = channelMetrics.Sum(snapshot => snapshot.PeerCiphertextToTarget),
         peerCiphertextToCaller = channelMetrics.Sum(snapshot => snapshot.PeerCiphertextToCaller),
+        peerDirectBytesToTarget = channelMetrics.Sum(snapshot => snapshot.PeerDirectBytesToTarget),
+        peerDirectBytesToCaller = channelMetrics.Sum(snapshot => snapshot.PeerDirectBytesToCaller),
         tcpIdleTimeoutSeconds = runtime.Configuration.Server.Limits.TcpIdleTimeoutSeconds,
         halfCloseDrainTimeoutSeconds = runtime.Configuration.Server.Limits.HalfCloseDrainTimeoutSeconds
     };
@@ -706,6 +719,25 @@ internal sealed class AutomationStartupReconcileService(AutomationChangeService 
     {
         await changes.ReconcileAsync(cancellationToken);
         logger.LogInformation("Automation startup change reconciliation completed.");
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+internal sealed class DirectLeaseRecoveryService(PeerRelayRegistry peerRelays) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken) =>
+        peerRelays.AcquireRecoveredLeasesAsync(cancellationToken);
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+internal sealed class DirectLeaseSettlementService(PeerRelayRegistry peerRelays, IHostApplicationLifetime lifetime) : IHostedService
+{
+    public Task StartAsync(CancellationToken cancellationToken)
+    {
+        peerRelays.StartRecoveredLeaseSettlements(lifetime.ApplicationStopping);
+        return Task.CompletedTask;
     }
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;

@@ -9,9 +9,10 @@ using RelayLink.Transport;
 
 namespace RelayLink.Agent;
 
-public sealed class ControlSessionWorker(AgentConfiguration configuration, AgentStatus status, AgentDiagnosticLog diagnostics, AgentConnectionQuota quota, ILogger<ControlSessionWorker> logger, AgentUpdateCoordinator? updates = null) : BackgroundService
+public sealed class ControlSessionWorker(AgentConfiguration configuration, AgentStatus status, AgentDiagnosticLog diagnostics, AgentConnectionQuota quota, ILogger<ControlSessionWorker> logger, AgentUpdateCoordinator? updates = null, ISuspendAwareClock? directClock = null) : BackgroundService
 {
     private readonly HttpProxyRuntime httpProxy = new(configuration, logger);
+    private readonly ISuspendAwareClock directClock = directClock ?? SystemSuspendAwareClock.Shared;
     private TimeSpan halfCloseDrainTimeout = TimeSpan.FromSeconds(300);
     private TimeSpan tcpIdleTimeout = TimeSpan.Zero;
     private readonly Random random = new();
@@ -77,8 +78,11 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
         var reader = new FrameReader(tls);
         var writer = new FrameWriter(tls);
         var offerRelayControl = tls is SslStream { IsAuthenticated: true, IsEncrypted: true };
+        var offerDirectEnabled = offerRelayControl && directClock.IsSupported && configuration.PeerDirect?.Enabled != false;
+        var offerDirectQuic = offerDirectEnabled && PeerQuicDirectTransport.IsSupported;
+        var offerDirectPlainTcp = offerDirectEnabled;
         await writer.WriteAsync(new Frame(FrameType.Register, JsonProtocolSerializer.Serialize(new RegisterMessage(configuration.ClientId, configuration.Secret, RelayLinkVersion.CurrentSemVer, identity.Fingerprint)
-        { RelayControlReady = offerRelayControl, MappingEncryptionStatus = true, UpdateCapability = updates?.Enabled == true, Platform = updates?.Platform })), handshakeTimeout.Token);
+        { RelayControlReady = offerRelayControl, MappingEncryptionStatus = true, PeerDirectQuicReady = offerDirectQuic, PeerDirectPlainTcpReady = offerDirectPlainTcp, UpdateCapability = updates?.Enabled == true, Platform = updates?.Platform })), handshakeTimeout.Token);
         var accepted = await reader.ReadAsync(ProtocolConstants.MaxControlPayloadLength, handshakeTimeout.Token);
         if (accepted?.Type == FrameType.Error) throw AgentPermanentException.FromServerError(accepted, "registration");
         if (accepted?.Type != FrameType.RegisterAccepted) throw new ProtocolException("Expected RegisterAccepted.");
@@ -100,7 +104,11 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
         using var sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var activeConfiguration = new SessionConfiguration(registration.ConfigVersion, registration.Config);
         await using var peerSession = new PeerSessionCoordinator(configuration, identity, registration.SessionId, writer, logger, quota, sessionCancellation.Token, httpProxy, halfCloseDrainTimeout, tcpIdleTimeout,
-            offerRelayControl && registration.RelayControlReady);
+            offerRelayControl && registration.RelayControlReady,
+            offerDirectQuic && registration.PeerDirectQuicReady,
+            offerDirectPlainTcp && registration.PeerDirectPlainTcpReady,
+            registration.PeerDirectPolicy,
+            directClock);
         await httpProxy.PrepareAsync(registration.Config, sessionCancellation.Token);
         await writer.WriteAsync(new Frame(FrameType.HttpStatus, JsonProtocolSerializer.Serialize(new HttpStatusMessage(registration.SessionId, registration.ConfigVersion, httpProxy.States))), sessionCancellation.Token);
         peerSession.ApplyConfiguration(httpProxy.EffectivePeerConfiguration(registration.Config));
@@ -195,6 +203,13 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
                 if (frame.Type == FrameType.PeerOpen)
                 {
                     peerSession.Open(JsonProtocolSerializer.Deserialize<PeerOpenMessage>(frame.Payload.Span));
+                    continue;
+                }
+
+                if (frame.Type is FrameType.PeerDirectStart or FrameType.PeerDirectCandidates or FrameType.PeerDirectLeaseGrant or
+                    FrameType.PeerDirectPrepare or FrameType.PeerDirectTargetReady or FrameType.PeerDirectCancel or FrameType.PeerDirectRevoke)
+                {
+                    peerSession.ReceiveDirectFrame(frame);
                     continue;
                 }
 

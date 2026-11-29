@@ -45,6 +45,9 @@ public sealed class ChannelMetrics
     private long peerFailed;
     private long peerCiphertextToTarget;
     private long peerCiphertextToCaller;
+    private long peerDirectOpened;
+    private long peerDirectBytesToTarget;
+    private long peerDirectBytesToCaller;
     private int peerPending;
     private int peerActive;
     private long udpDropped;
@@ -63,10 +66,13 @@ public sealed class ChannelMetrics
     public void AddToCaller(int bytes) => Interlocked.Add(ref bytesToCaller, bytes);
     public void PeerAccepted() { Interlocked.Increment(ref peerAccepted); Interlocked.Increment(ref peerPending); }
     public void PeerOpened() { Interlocked.Decrement(ref peerPending); Interlocked.Increment(ref peerOpened); Interlocked.Increment(ref peerActive); }
+    public void PeerDirectOpened() { Interlocked.Decrement(ref peerPending); Interlocked.Increment(ref peerOpened); Interlocked.Increment(ref peerDirectOpened); Interlocked.Increment(ref peerActive); }
     public void PeerFailed() { Interlocked.Decrement(ref peerPending); Interlocked.Increment(ref peerFailed); }
     public void PeerClosed() => Interlocked.Decrement(ref peerActive);
     public void AddPeerCiphertextToTarget(int bytes) => Interlocked.Add(ref peerCiphertextToTarget, bytes);
     public void AddPeerCiphertextToCaller(int bytes) => Interlocked.Add(ref peerCiphertextToCaller, bytes);
+    public void AddPeerDirectToTarget(long bytes) { if (bytes > 0) Interlocked.Add(ref peerDirectBytesToTarget, bytes); }
+    public void AddPeerDirectToCaller(long bytes) { if (bytes > 0) Interlocked.Add(ref peerDirectBytesToCaller, bytes); }
     public long DatagramDropped() => Interlocked.Increment(ref udpDropped);
     public void MarkHttpIngressReady() => Volatile.Write(ref targetResult, new TargetConnectionResult("http_ingress_ready", DateTimeOffset.UtcNow));
     public void MarkTargetSuccess() => Volatile.Write(ref targetResult, new TargetConnectionResult("success", DateTimeOffset.UtcNow));
@@ -88,11 +94,14 @@ public sealed class ChannelMetrics
     {
         PeerAcceptedTotal = Interlocked.Read(ref peerAccepted),
         PeerOpenedTotal = Interlocked.Read(ref peerOpened),
+        PeerDirectOpenedTotal = Interlocked.Read(ref peerDirectOpened),
         PeerOpenFailedTotal = Interlocked.Read(ref peerFailed),
         PeerPendingConnections = Volatile.Read(ref peerPending),
         PeerActiveConnections = Volatile.Read(ref peerActive),
         PeerCiphertextToTarget = Interlocked.Read(ref peerCiphertextToTarget),
         PeerCiphertextToCaller = Interlocked.Read(ref peerCiphertextToCaller),
+        PeerDirectBytesToTarget = Interlocked.Read(ref peerDirectBytesToTarget),
+        PeerDirectBytesToCaller = Interlocked.Read(ref peerDirectBytesToCaller),
         UdpDroppedTotal = Interlocked.Read(ref udpDropped)
     };
 }
@@ -101,11 +110,14 @@ public sealed record ChannelMetricsSnapshot(long AcceptedTotal, long OpenedTotal
 {
     public long PeerAcceptedTotal { get; init; }
     public long PeerOpenedTotal { get; init; }
+    public long PeerDirectOpenedTotal { get; init; }
     public long PeerOpenFailedTotal { get; init; }
     public int PeerPendingConnections { get; init; }
     public int PeerActiveConnections { get; init; }
     public long PeerCiphertextToTarget { get; init; }
     public long PeerCiphertextToCaller { get; init; }
+    public long PeerDirectBytesToTarget { get; init; }
+    public long PeerDirectBytesToCaller { get; init; }
     public long UdpDroppedTotal { get; init; }
 }
 public sealed record TargetConnectionResult(string Result, DateTimeOffset TimeUtc);

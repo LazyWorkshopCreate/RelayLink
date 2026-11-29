@@ -328,6 +328,7 @@ public sealed class AutomationChangeService(
                     UdpIdleTimeoutSeconds = GetInt(root, "udpIdleTimeoutSeconds"),
                     AuthorizedClientsOnly = GetBool(root, "authorizedClientsOnly"),
                     EndToEndEncryptionEnabled = GetBool(root, "endToEndEncryptionEnabled"),
+                    PeerRoutingPolicy = GetString(root, "peerRoutingPolicy"),
                     Tags = GetStringArray(root, "tags") ?? [],
                     SecurityGroupId = GetString(root, "securityGroupId")
                 }, cancellationToken);
@@ -352,6 +353,7 @@ public sealed class AutomationChangeService(
                     UdpIdleTimeoutSeconds = existing.UdpIdleTimeoutSeconds,
                     AuthorizedClientsOnly = existing.AuthorizedClientsOnly,
                     EndToEndEncryptionEnabled = GetBool(root, "endToEndEncryptionEnabled"),
+                    PeerRoutingPolicy = existing.PeerRoutingPolicy,
                     AccessSecret = existing.AccessSecret,
                     SecurityGroupId = existing.SecurityGroupId,
                     Tags = existing.Tags

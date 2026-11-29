@@ -5,24 +5,44 @@
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
         <meta
             name="description"
-            content="RelayLink 是一个基于 .NET 的开源反向 TCP / UDP 代理，让云端应用在内网无需开放公网入站端口的情况下访问 TCP 与单播 UDP 服务。"
+            content="RelayLink 是一个基于 .NET 10 的开源反向 TCP / 单播 UDP / HTTP(S) 代理，让云端与跨内网应用在无需开放公网入站端口的情况下安全访问内网服务。"
         />
-        <meta name="theme-color" content="#08111f" />
-        <title>RelayLink · 让内网 TCP / UDP 服务可控地被访问</title>
+        <meta name="theme-color" content="#060911" />
+        <meta property="og:type" content="website" />
+        <meta property="og:site_name" content="RelayLink" />
+        <meta property="og:title" content="RelayLink · 让内网 TCP / UDP / HTTP(S) 服务可控地被访问" />
+        <meta
+            property="og:description"
+            content="RelayLink 是一个基于 .NET 10 的开源反向 TCP / 单播 UDP / HTTP(S) 代理，让云端与跨内网应用在无需开放公网入站端口的情况下安全访问内网服务。"
+        />
+        <meta property="og:url" content="https://relaylink.lazyworkshop.site/" />
+        <meta property="og:image" content="https://relaylink.lazyworkshop.site/assets/og-image.png" />
+        <meta property="og:image:width" content="1200" />
+        <meta property="og:image:height" content="630" />
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:title" content="RelayLink · 让内网 TCP / UDP / HTTP(S) 服务可控地被访问" />
+        <meta
+            name="twitter:description"
+            content="RelayLink 是一个基于 .NET 10 的开源反向 TCP / 单播 UDP / HTTP(S) 代理，让云端与跨内网应用在无需开放公网入站端口的情况下安全访问内网服务。"
+        />
+        <meta name="twitter:image" content="https://relaylink.lazyworkshop.site/assets/og-image.png" />
+        <title>RelayLink · 让内网 TCP / UDP / HTTP(S) 服务可控地被访问</title>
+        <link rel="canonical" href="https://relaylink.lazyworkshop.site/" />
         <link rel="alternate" hreflang="zh-CN" href="./" />
         <link rel="alternate" hreflang="en" href="./en/" />
         <link rel="alternate" hreflang="x-default" href="./" />
         <link rel="icon" type="image/svg+xml" href="./assets/relaylink-icon.svg" />
-        <link rel="stylesheet" href="./assets/styles.css?v=20261005-1" />
-        <script src="./assets/app.js?v=20261005-1" defer></script>
+        <link rel="stylesheet" href="./assets/styles.css?v=20261129-6" />
+        <script src="./assets/app.js?v=20261129-3" defer></script>
     </head>
     <body>
         <a class="skip-link" href="#main">跳到正文</a>
         <header class="site-header" data-header>
             <div class="shell header-inner">
                 <a class="brand" href="{{HOME}}" aria-label="RelayLink 首页">
-                    <img src="./assets/relaylink-icon.svg" alt="" width="36" height="36" />
+                    <img src="./assets/relaylink-icon.svg" alt="" width="34" height="34" />
                     <span>RelayLink</span>
+                    <em class="brand-badge">v0.1.0-rc.18</em>
                 </a>
                 <nav class="main-nav" aria-label="主导航">
                     <a href="{{HOME}}">首页</a>
@@ -30,139 +50,299 @@
                     <a href="{{DOCS}}">文档</a>
                     <a href="{{RELEASES}}">动态</a>
                 </nav>
-                <a class="language-link" href="{{LANGUAGE}}" aria-label="Switch language">EN</a>
-                <a
-                    class="header-link"
-                    href="https://github.com/LazyWorkshopCreate/RelayLink"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                >
-                    GitHub
-                    <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m5.5 3.5 5 5m0-5v5h-5" /></svg>
-                </a>
+                <div class="header-actions">
+                    <a class="language-link" href="{{LANGUAGE}}" aria-label="Switch language">EN</a>
+                    <a
+                        class="header-link"
+                        href="https://github.com/LazyWorkshopCreate/RelayLink"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                    >
+                        GitHub
+                        <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m5.5 3.5 5 5m0-5v5h-5" /></svg>
+                    </a>
+                </div>
             </div>
         </header>
 
         <main id="main">
             <section class="hero" id="top" aria-labelledby="hero-title">
-                <div class="shell hero-grid">
-                    <div class="hero-copy">
-                        <p class="eyebrow"><span></span> 开源 · .NET · TCP / UDP</p>
-                        <h1 id="hero-title">内网不开放<br />入站端口，<br /><em>服务仍然可达。</em></h1>
+                <div class="hero-glow" aria-hidden="true"></div>
+                <div class="shell hero-shell">
+                    <div class="hero-center">
+                        <p class="eyebrow"><span></span> 开源 · .NET 10 · 零公网入站端口</p>
+                        <h1 id="hero-title">内网不开端口，<br /><em>服务安全可达。</em></h1>
                         <p class="hero-lead">
-                            RelayLink 让 Agent 主动连接服务端，把分散在不同内网中的 SQL Server、RDP、HTTP(S)
-                            与其他 TCP / UDP 服务，变成可集中配置、可授权、可审计的连接，并提供可选的 CLI 自动化与六语言入口 SDK。
+                            自托管反向 TCP / UDP / HTTP(S) 代理。Agent 主动外连，服务端集中授权，互访默认内层 TLS，支持优先 P2P 直连。
                         </p>
                         <div class="hero-actions">
-                            <a class="button primary" href="{{GUIDES}}">开始部署</a>
-                            <a class="button secondary" href="#product">了解工作方式</a>
+                            <a class="button primary" href="{{GUIDES}}quickstart/">快速开始</a>
+                            <a
+                                class="button secondary"
+                                href="https://github.com/LazyWorkshopCreate/RelayLink"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                >查看 GitHub</a
+                            >
                         </div>
                         <ul class="hero-facts" aria-label="支持范围">
-                            <li><strong>Server</strong><span>Linux / Windows</span></li>
-                            <li><strong>Agent</strong><span>Windows / Linux / macOS</span></li>
-                            <li><strong>协议与集成</strong><span>TCP / 单播 UDP / HTTP(S) v5 · 六语言 SDK</span></li>
+                            <li>Windows · Linux · macOS</li>
+                            <li>TCP · 单播 UDP · HTTP(S)</li>
+                            <li>AI CLI &amp; 六语言 SDK</li>
                         </ul>
-                        <p class="hero-udp-note"><a href="guides/udp-forwarding/">UDP 使用与升级说明 →</a> · <a href="guides/http-reverse-proxy/">HTTP/HTTPS 代理指南 →</a><br /><span>rc.9+ 兼容 v3 TCP；UDP 需 Agent 支持 v4，HTTP/HTTPS 需支持 v5。</span></p>
                     </div>
 
-                    <div class="topology" aria-label="RelayLink 连接拓扑示意图">
-                        <div class="topology-label">连接永远由 Agent 发起</div>
-                        <div class="node cloud-node">
-                            <span class="node-kicker">Cloud</span>
-                            <strong>RelayLink Server</strong>
-                            <small>认证 · 配置 · 中继</small>
+                    <div class="topology-card" aria-label="RelayLink 连接拓扑示意图">
+                        <div class="topology-bar">
+                            <div class="topology-tabs" role="tablist" aria-label="连接拓扑模式">
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    class="topo-tab active"
+                                    aria-selected="true"
+                                    aria-controls="topo-panel-cloud"
+                                    id="topo-tab-cloud"
+                                    data-topo-tab="cloud"
+                                >
+                                    云端穿透
+                                </button>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    class="topo-tab"
+                                    aria-selected="false"
+                                    aria-controls="topo-panel-peer"
+                                    id="topo-tab-peer"
+                                    data-topo-tab="peer"
+                                    tabindex="-1"
+                                >
+                                    加密互访
+                                </button>
+                                <button
+                                    type="button"
+                                    role="tab"
+                                    class="topo-tab"
+                                    aria-selected="false"
+                                    aria-controls="topo-panel-automation"
+                                    id="topo-tab-automation"
+                                    data-topo-tab="automation"
+                                    tabindex="-1"
+                                >
+                                    AI CLI 与 SDK
+                                </button>
+                            </div>
                         </div>
-                        <div class="route route-a"><span>控制 / 数据</span></div>
-                        <div class="route route-b"><span>控制 / 数据</span></div>
-                        <div class="node agent-node agent-a">
-                            <span class="status-dot"></span>
-                            <span class="node-kicker">Branch A</span>
-                            <strong>Agent</strong>
-                            <small>SQL Server :1433</small>
+
+                        <div
+                            class="topology-panel active"
+                            role="tabpanel"
+                            id="topo-panel-cloud"
+                            aria-labelledby="topo-tab-cloud"
+                            data-topo-panel="cloud"
+                        >
+                            <div class="topo-stage">
+                                <div class="topo-node">
+                                    <strong>云端应用</strong>
+                                    <small>Proxy Port</small>
+                                </div>
+                                <div class="topo-link">
+                                    <span class="link-badge">TCP · UDP · HTTPS</span>
+                                    <svg viewBox="0 0 120 16" aria-hidden="true">
+                                        <line x1="4" y1="8" x2="116" y2="8" />
+                                        <circle class="flow-dot" cx="12" cy="8" r="3" />
+                                    </svg>
+                                </div>
+                                <div class="topo-node topo-server">
+                                    <strong>RelayLink Server</strong>
+                                    <small>Control TLS · Relay</small>
+                                </div>
+                                <div class="topo-link reverse">
+                                    <span class="link-badge">仅出站连接</span>
+                                    <svg viewBox="0 0 120 16" aria-hidden="true">
+                                        <line x1="4" y1="8" x2="116" y2="8" />
+                                        <circle class="flow-dot delay" cx="108" cy="8" r="3" />
+                                    </svg>
+                                </div>
+                                <div class="topo-node topo-agent">
+                                    <span class="status-dot"></span>
+                                    <strong>内网 Agent</strong>
+                                    <small>SQL · RDP · Web</small>
+                                </div>
+                            </div>
+                            <p class="topology-caption">Agent 主动外连服务端，内网无需开放公网入站端口。</p>
                         </div>
-                        <div class="node agent-node agent-b">
-                            <span class="status-dot"></span>
-                            <span class="node-kicker">Branch B</span>
-                            <strong>Agent</strong>
-                            <small>RDP :3389</small>
+
+                        <div
+                            class="topology-panel"
+                            role="tabpanel"
+                            id="topo-panel-peer"
+                            aria-labelledby="topo-tab-peer"
+                            data-topo-panel="peer"
+                            hidden
+                        >
+                            <div class="topo-stage">
+                                <div class="topo-node topo-agent">
+                                    <span class="status-dot"></span>
+                                    <strong>访问方 Agent</strong>
+                                    <small>127.0.0.1</small>
+                                </div>
+                                <div class="topo-link">
+                                    <span class="link-badge">内层 TLS 密文</span>
+                                    <svg viewBox="0 0 120 16" aria-hidden="true">
+                                        <line x1="4" y1="8" x2="116" y2="8" />
+                                        <circle class="flow-dot" cx="12" cy="8" r="3" />
+                                    </svg>
+                                </div>
+                                <div class="topo-node topo-server">
+                                    <strong>RelayLink Server</strong>
+                                    <small>零载荷明文读取</small>
+                                </div>
+                                <div class="topo-link">
+                                    <span class="link-badge">端到端校验</span>
+                                    <svg viewBox="0 0 120 16" aria-hidden="true">
+                                        <line x1="4" y1="8" x2="116" y2="8" />
+                                        <circle class="flow-dot delay" cx="12" cy="8" r="3" />
+                                    </svg>
+                                </div>
+                                <div class="topo-node topo-agent">
+                                    <span class="status-dot"></span>
+                                    <strong>目标 Agent</strong>
+                                    <small>RDP · HTTP(S)</small>
+                                </div>
+                            </div>
+                            <p class="topology-caption">Agent 间默认建立内层 TLS 中继；授权 raw TCP/UDP 可按通道开启 P2P 直连（加密 QUIC / 明文 ICE-TCP），不可达时自动回退。</p>
                         </div>
-                        <p class="topology-note">内网侧只需具备出站连接能力</p>
+
+                        <div
+                            class="topology-panel"
+                            role="tabpanel"
+                            id="topo-panel-automation"
+                            aria-labelledby="topo-tab-automation"
+                            data-topo-panel="automation"
+                            hidden
+                        >
+                            <div class="topo-stage">
+                                <div class="topo-node">
+                                    <strong>AI Agent / SDK</strong>
+                                    <small>6 Languages</small>
+                                </div>
+                                <div class="topo-link">
+                                    <span class="link-badge">配对码 + 审批</span>
+                                    <svg viewBox="0 0 120 16" aria-hidden="true">
+                                        <line x1="4" y1="8" x2="116" y2="8" />
+                                        <circle class="flow-dot" cx="12" cy="8" r="3" />
+                                    </svg>
+                                </div>
+                                <div class="topo-node topo-server">
+                                    <strong>RelayLink Server</strong>
+                                    <small>Loopback API</small>
+                                </div>
+                                <div class="topo-link">
+                                    <span class="link-badge">受控下发</span>
+                                    <svg viewBox="0 0 120 16" aria-hidden="true">
+                                        <line x1="4" y1="8" x2="116" y2="8" />
+                                        <circle class="flow-dot delay" cx="12" cy="8" r="3" />
+                                    </svg>
+                                </div>
+                                <div class="topo-node topo-agent">
+                                    <span class="status-dot"></span>
+                                    <strong>内网通道</strong>
+                                    <small>Channels &amp; ACL</small>
+                                </div>
+                            </div>
+                            <p class="topology-caption">AI 变更需经管理台人工审批；六语言 SDK 零三方依赖直连本机入口。</p>
+                        </div>
                     </div>
+
+                    <p class="hero-udp-note">
+                        <a href="guides/udp-forwarding/">UDP 使用指南 →</a> ·
+                        <a href="guides/http-reverse-proxy/">HTTP(S) 代理指南 →</a> ·
+                        <span>rc.9+ 兼容 v3 TCP（UDP 需 v4，HTTP 需 v5）</span>
+                    </p>
                 </div>
             </section>
 
             <section class="section product-section" id="product" aria-labelledby="product-title">
-                <div class="shell">
-                    <div class="section-heading split-heading">
-                        <div>
-                            <p class="section-number">01 / 产品介绍</p>
-                            <h2 id="product-title">不是另一张网络，<br />只是那根<br />可靠的管子。</h2>
-                        </div>
-                        <p>
-                            RelayLink 不做 VPN、P2P 打洞，也不解析业务协议。它只负责转发受控的 TCP 字节流与单播 UDP 报文，让应用继续使用原来的地址、账号、权限和 TLS。
-                        </p>
+                <div class="shell arch-shell">
+                    <div class="section-head-center">
+                        <p class="section-number">01 / 核心架构</p>
+                        <h2 id="product-title">不是另一张 VPN，<br />只是那根<em>可靠的管子。</em></h2>
+                        <p class="section-sub">不做虚拟网卡，也不解析业务载荷；只做透明可控的连接转发。</p>
                     </div>
 
-                    <div class="capability-grid">
-                        <article class="capability feature-card">
-                            <div class="icon-box" aria-hidden="true">
-                                <svg viewBox="0 0 24 24"><path d="M4 8h16M7 4 3 8l4 4M20 16H4m13-4 4 4-4 4" /></svg>
-                            </div>
-                            <p class="card-kicker">连接模式</p>
-                            <h3>云端访问内网目标</h3>
-                            <p>云端应用连接 Server 的代理端口，Server 经已认证 Agent 转发到内网目标。</p>
-                            <div class="mini-route"><span>Cloud app</span><i></i><span>Server</span><i></i><span>Agent</span></div>
+                    <div class="pillar-row">
+                        <article class="pillar-item">
+                            <span>01</span>
+                            <h3>云端穿透与加密互访</h3>
+                            <p>云端直连代理端口，跨分支经本机 <code>127.0.0.1</code> 接入；raw TCP/UDP 可选优先直连（QUIC / ICE-TCP）并自动回退同模式中继。</p>
                         </article>
-                        <article class="capability">
-                            <div class="icon-box" aria-hidden="true">
-                                <svg viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.6 2.8 8.1 7 10 4.2-1.9 7-5.4 7-10V6l-7-3Z" /><path d="m9 12 2 2 4-4" /></svg>
-                            </div>
-                            <p class="card-kicker">安全模型</p>
-                            <h3>授权的 Agent 互访</h3>
-                            <p>访问方使用本机回环入口，流量经服务端中继。Agent 间默认使用 TLS 加密。管理员可为原始 TCP 或单播 UDP 通道关闭业务加密，此时服务端可读取未经业务自行加密的内容。</p>
+
+                        <article class="pillar-item">
+                            <span>02</span>
+                            <h3>TCP · 单播 UDP · HTTP(S)</h3>
+                            <p>透明转发 TCP 流，支持来源隔离单播 UDP（v4）与目标 Agent YARP HTTP/HTTPS（v5）。</p>
                         </article>
-                        <article class="capability boundary-card">
-                            <p class="card-kicker">明确边界</p>
-                            <h3>透明转发，不碰业务数据</h3>
-                            <ul class="check-list">
-                                <li>不解析 SQL / TDS 等业务协议</li>
-                                <li>不替代目标服务身份认证</li>
-                                <li>不提供 UDP 广播/组播、VPN 或 IP 层组网</li>
+
+                        <article class="pillar-item">
+                            <span>03</span>
+                            <h3>多服务端与受控更新</h3>
+                            <p>单台 Agent 接入多台 Server，内置 SQLite 审计与 SHA-256 校验更新指引，不做静默自更新。</p>
+                        </article>
+                    </div>
+
+                    <div class="arch-split">
+                        <article class="arch-panel">
+                            <p class="arch-kicker">CLI &amp; SDKS · C# · PYTHON · TS · GO · JAVA · RUST</p>
+                            <p class="arch-desc">可选回环自动化 CLI 需经管理台人工审批；六语言数据面 SDK 零外部依赖直连本机入口。</p>
+                            <div class="arch-terminal">
+                                <div class="arch-terminal-bar">
+                                    <span></span><span></span><span></span>
+                                    <em>relaylink-cli · loopback HTTPS</em>
+                                </div>
+                                <pre><code><span class="t-prompt">$</span> relaylink pair --scope channels.read --scope channels.write
+<span class="t-accent">USER_CODE=K9M4-2QXT</span>  <span class="t-comment"># Approve in Admin UI</span>
+<span class="t-prompt">$</span> relaylink changes submit --type channel.create --dry-run</code></pre>
+                            </div>
+                        </article>
+
+                        <article class="arch-panel">
+                            <p class="arch-kicker">BOUNDARIES &amp; SECURITY</p>
+                            <ul class="boundary-list">
+                                <li><span class="b-mark no" aria-hidden="true">×</span><span>不解析 SQL / TDS，也不替代目标服务认证</span></li>
+                                <li><span class="b-mark no" aria-hidden="true">×</span><span>不提供 VPN、虚拟网卡或 UDP 广播/组播</span></li>
+                                <li><span class="b-mark draft" aria-hidden="true">~</span><span>互访默认仅中继；raw TCP/UDP 可选优先直连（QUIC / ICE-TCP），已实测跨云公网打洞与受限 NAT 自动回退同模式中继</span></li>
+                                <li class="boundary-warn"><span class="b-mark warn" aria-hidden="true">!</span><span>普通代理数据隧道为明文，敏感业务请启用业务 TLS 或互访内层 TLS</span></li>
                             </ul>
                         </article>
                     </div>
-
-                    <aside class="security-note">
-                        <span class="note-mark">!</span>
-                        <div>
-                            <strong>安全边界要先看清</strong>
-                            <p>
-                                普通 TCP 字节流与 UDP 报文均经数据隧道转发，普通代理不提供链路加密。敏感业务应启用业务自身
-                                TLS，或部署在受保护的网络链路中；应用层安全组不能替代加密。
-                            </p>
-                        </div>
-                    </aside>
                 </div>
             </section>
 
             {{CONTENT_LINKS}}
+
             <section class="closing" aria-labelledby="closing-title">
-                <div class="shell closing-inner">
-                    <p class="section-number">OPEN SOURCE</p>
-                    <h2 id="closing-title">让连接先成立。<br /><em>剩下的，交给业务本身。</em></h2>
-                    <div class="closing-actions">
-                        <a class="button light" href="https://github.com/LazyWorkshopCreate/RelayLink" target="_blank" rel="noopener noreferrer">在 GitHub 查看源码</a>
-                        <a class="text-link" href="https://github.com/LazyWorkshopCreate/RelayLink/tree/main/docs" target="_blank" rel="noopener noreferrer">阅读设计与 ADR →</a>
+                <div class="shell arch-shell">
+                    <div class="closing-card">
+                        <p class="section-number">OPEN SOURCE · .NET 10</p>
+                        <h2 id="closing-title">让连接先成立。<br /><em>剩下的，交给业务本身。</em></h2>
+                        <div class="closing-actions">
+                            <a class="button primary" href="https://github.com/LazyWorkshopCreate/RelayLink" target="_blank" rel="noopener noreferrer">在 GitHub 查看源码</a>
+                            <a class="button secondary" href="https://github.com/LazyWorkshopCreate/RelayLink/tree/main/docs" target="_blank" rel="noopener noreferrer">阅读设计与 ADR →</a>
+                        </div>
                     </div>
                 </div>
             </section>
         </main>
 
         <footer class="site-footer">
-            <div class="shell footer-inner">
-                <a class="brand" href="{{HOME}}"><img src="./assets/relaylink-icon.svg" alt="" width="30" height="30" /><span>RelayLink</span></a>
-                <p>开源反向 TCP / UDP 代理 · Built with .NET</p>
-                <div><a href="https://github.com/LazyWorkshopCreate/RelayLink" target="_blank" rel="noopener noreferrer">GitHub</a><a href="https://github.com/LazyWorkshopCreate/RelayLink/tree/main/docs" target="_blank" rel="noopener noreferrer">Docs</a></div>
+            <div class="shell arch-shell footer-inner">
+                <a class="brand" href="{{HOME}}"><img src="./assets/relaylink-icon.svg" alt="" width="28" height="28" /><span>RelayLink</span></a>
+                <p>开源反向 TCP / UDP / HTTP(S) 代理 · Built with .NET 10</p>
+                <div>
+                    <a href="https://github.com/LazyWorkshopCreate/RelayLink" target="_blank" rel="noopener noreferrer">GitHub</a>
+                    <a href="https://github.com/LazyWorkshopCreate/RelayLink/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+                    <a href="https://github.com/LazyWorkshopCreate/RelayLink/tree/main/docs" target="_blank" rel="noopener noreferrer">Docs</a>
+                </div>
             </div>
         </footer>
     </body>

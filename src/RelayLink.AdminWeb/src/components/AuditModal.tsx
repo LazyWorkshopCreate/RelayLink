@@ -137,6 +137,15 @@ export function AuditModal({
                                 <td>{time(item.occurredAtUtc)}</td>
                                 <td>
                                     {auditLabels[item.eventType] || item.eventType}
+                                    {item.transportPath && (
+                                        <div>
+                                            {item.transportPath === 'direct_quic'
+                                                ? '直连 QUIC'
+                                                : item.transportPath === 'direct_tcp'
+                                                  ? '直连 TCP'
+                                                  : '服务端中继'}
+                                        </div>
+                                    )}
                                     {item.targetVersion && (
                                         <div>
                                             v{item.targetVersion} {item.assetName}

@@ -30,12 +30,13 @@ public sealed class ChannelConfigurationEditor(
                 UdpIdleTimeoutSeconds = request.UdpIdleTimeoutSeconds ?? existing.UdpIdleTimeoutSeconds,
                 AuthorizedClientsOnly = request.AuthorizedClientsOnly ?? existing.AuthorizedClientsOnly,
                 EndToEndEncryptionEnabled = request.EndToEndEncryptionEnabled ?? existing.EndToEndEncryptionEnabled,
+                PeerRoutingPolicy = existing.ApplicationProtocol == "http" ? RelayLink.Protocol.PeerRoutingPolicies.RelayOnly : request.PeerRoutingPolicy ?? existing.PeerRoutingPolicy,
                 AccessSecret = request.AccessSecret ?? existing.AccessSecret,
                 SecurityGroupId = request.SecurityGroupId is null ? existing.SecurityGroupId : string.IsNullOrWhiteSpace(request.SecurityGroupId) ? null : request.SecurityGroupId,
                 Tags = NormalizeTags(request.Tags)
             };
             if (updated.AuthorizedClientsOnly) updated = updated with { SecurityGroupId = null };
-            else updated = updated with { EndToEndEncryptionEnabled = true };
+            else updated = updated with { EndToEndEncryptionEnabled = true, PeerRoutingPolicy = RelayLink.Protocol.PeerRoutingPolicies.RelayOnly };
             if (updated.AuthorizedClientsOnly && string.IsNullOrWhiteSpace(updated.AccessSecret)) updated = updated with { AccessSecret = NewAccessSecret() };
             return (client with { Channels = client.Channels.Select(channel => channel.ChannelId == existing.ChannelId ? updated : channel).ToArray() }, updated);
         }, cancellationToken);
@@ -53,6 +54,7 @@ public sealed class ChannelConfigurationEditor(
                 UdpIdleTimeoutSeconds = request.UdpIdleTimeoutSeconds ?? 60,
                 AuthorizedClientsOnly = request.AuthorizedClientsOnly ?? false,
                 EndToEndEncryptionEnabled = request.AuthorizedClientsOnly == true ? request.EndToEndEncryptionEnabled ?? true : true,
+                PeerRoutingPolicy = request.AuthorizedClientsOnly == true ? request.PeerRoutingPolicy ?? RelayLink.Protocol.PeerRoutingPolicies.RelayOnly : RelayLink.Protocol.PeerRoutingPolicies.RelayOnly,
                 AccessSecret = (request.AuthorizedClientsOnly ?? false) && string.IsNullOrWhiteSpace(request.AccessSecret) ? NewAccessSecret() : request.AccessSecret,
                 SecurityGroupId = request.AuthorizedClientsOnly == true || string.IsNullOrWhiteSpace(request.SecurityGroupId) ? null : request.SecurityGroupId,
                 Tags = NormalizeTags(request.Tags)
@@ -185,6 +187,7 @@ public sealed record ChannelUpdateRequest(string DisplayName, bool Enabled, stri
     public int? UdpIdleTimeoutSeconds { get; init; }
     public bool? AuthorizedClientsOnly { get; init; }
     public bool? EndToEndEncryptionEnabled { get; init; }
+    public string? PeerRoutingPolicy { get; init; }
     public string? AccessSecret { get; init; }
     public string? SecurityGroupId { get; init; }
     public IReadOnlyList<string> Tags { get; init; } = [];
@@ -196,6 +199,7 @@ public sealed record ChannelCreateRequest(string ChannelId, string DisplayName, 
     public int? UdpIdleTimeoutSeconds { get; init; }
     public bool? AuthorizedClientsOnly { get; init; }
     public bool? EndToEndEncryptionEnabled { get; init; }
+    public string? PeerRoutingPolicy { get; init; }
     public string? AccessSecret { get; init; }
     public string? SecurityGroupId { get; init; }
     public IReadOnlyList<string> Tags { get; init; } = [];

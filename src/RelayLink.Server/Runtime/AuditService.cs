@@ -24,6 +24,8 @@ public sealed record AuditEvent(string EventType, string Outcome)
     public string? DeviceKeyThumbprint { get; init; }
     public string? TargetVersion { get; init; }
     public string? AssetName { get; init; }
+    public string? TransportPath { get; init; }
+    public bool? Encrypted { get; init; }
 }
 
 public sealed record AuditEventRow(Guid EventId, DateTimeOffset OccurredAtUtc, string EventType, string Outcome,
@@ -35,6 +37,8 @@ public sealed record AuditEventRow(Guid EventId, DateTimeOffset OccurredAtUtc, s
     public string? DeviceKeyThumbprint { get; init; }
     public string? TargetVersion { get; init; }
     public string? AssetName { get; init; }
+    public string? TransportPath { get; init; }
+    public bool? Encrypted { get; init; }
 }
 
 public sealed record AuditPage(long Total, IReadOnlyList<AuditEventRow> Events);
@@ -83,8 +87,12 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
             await AddColumnIfMissingAsync(connection, "device_key_thumbprint", cancellationToken);
             await AddColumnIfMissingAsync(connection, "target_version", cancellationToken);
             await AddColumnIfMissingAsync(connection, "asset_name", cancellationToken);
+            await AddColumnIfMissingAsync(connection, "transport_path", cancellationToken);
+            await AddColumnIfMissingAsync(connection, "encrypted", cancellationToken, "INTEGER");
+            await DirectLeaseStore.EnsureSchemaAsync(connection, cancellationToken);
             // A previous process can die after the opening event was committed. Close only
             // unmatched openings, once, and retain their original correlation ID.
+            // Unexpired direct leases in 'awaiting_lease_expiry' are closed conservatively by DirectLeaseRecoveryService.
             await using var recover = connection.CreateCommand();
             recover.CommandText = """
                 INSERT INTO audit_event (event_id, occurred_at_utc, event_type, outcome, reason_code,
@@ -99,6 +107,9 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                     MAX(0, $now - occurred_at_utc), 0, 0, $instance
                 FROM audit_event AS opened
                 WHERE opened.event_type IN ('proxy_connection_opened', 'peer_connection_opened', 'agent_session_ready')
+                  AND NOT EXISTS (SELECT 1 FROM direct_lease_occupancy AS dl
+                    WHERE opened.event_type = 'peer_connection_opened' AND opened.connection_id IS NOT NULL
+                      AND dl.connection_id = opened.connection_id AND dl.state IN ('active', 'awaiting_lease_expiry', 'expired_on_restart'))
                   AND NOT EXISTS (SELECT 1 FROM audit_event AS closed
                     WHERE (
                         (opened.event_type = 'proxy_connection_opened' AND opened.connection_id IS NOT NULL
@@ -166,10 +177,12 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                     INSERT INTO audit_event (event_id, occurred_at_utc, event_type, outcome, reason_code,
                         connection_id, session_id, client_id, channel_id, mapping_id, caller_client_id,
                         target_client_id, actor, remote_ip, duration_ms, bytes_to_target, bytes_to_caller,
-                        server_instance_id, automation_grant_id, device_key_thumbprint, target_version, asset_name)
+                        server_instance_id, automation_grant_id, device_key_thumbprint, target_version, asset_name,
+                        transport_path, encrypted)
                     VALUES ($id, $at, $type, $outcome, $reason, $connection, $session, $client,
                         $channel, $mapping, $caller, $target, $actor, $remote, $duration,
-                        $toTarget, $toCaller, $instance, $grant, $thumb, $version, $asset)
+                        $toTarget, $toCaller, $instance, $grant, $thumb, $version, $asset,
+                        $transportPath, $encrypted)
                     ON CONFLICT(event_id) DO NOTHING
                     """;
                 command.Parameters.AddWithValue("$id", Guid.NewGuid().ToString());
@@ -194,6 +207,8 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                 command.Parameters.AddWithValue("$thumb", Db(value.DeviceKeyThumbprint));
                 command.Parameters.AddWithValue("$version", Db(value.TargetVersion));
                 command.Parameters.AddWithValue("$asset", Db(value.AssetName));
+                command.Parameters.AddWithValue("$transportPath", Db(value.TransportPath));
+                command.Parameters.AddWithValue("$encrypted", Db(value.Encrypted.HasValue ? (value.Encrypted.Value ? 1L : 0L) : null));
                 await command.ExecuteNonQueryAsync(cancellationToken);
                 var today = DateOnly.FromDateTime(DateTime.UtcNow);
                 if (today != lastTrimDate)
@@ -275,7 +290,8 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
             SELECT event_id, occurred_at_utc, event_type, outcome, reason_code, connection_id,
                    session_id, client_id, channel_id, mapping_id, caller_client_id, target_client_id,
                    actor, remote_ip, duration_ms, bytes_to_target, bytes_to_caller, server_instance_id,
-                   automation_grant_id, device_key_thumbprint, target_version, asset_name
+                   automation_grant_id, device_key_thumbprint, target_version, asset_name,
+                   transport_path, encrypted
             FROM audit_event WHERE {predicate}
             ORDER BY occurred_at_utc DESC, event_id DESC LIMIT $limit OFFSET $offset
             """;
@@ -294,7 +310,9 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                 AutomationGrantId = OptionalGuid(reader, 18),
                 DeviceKeyThumbprint = OptionalString(reader, 19),
                 TargetVersion = OptionalString(reader, 20),
-                AssetName = OptionalString(reader, 21)
+                AssetName = OptionalString(reader, 21),
+                TransportPath = OptionalString(reader, 22),
+                Encrypted = reader.IsDBNull(23) ? null : reader.GetInt64(23) != 0
             });
         return new AuditPage(total, items);
     }
@@ -344,7 +362,7 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
     /// 增量加列。用 PRAGMA 查既有列，避免 ALTER TABLE 重复执行报错；
     /// 旧审计库因此无需重建，符合兼容性内增补的要求。
     /// </summary>
-    private static async Task AddColumnIfMissingAsync(SqliteConnection connection, string column, CancellationToken cancellationToken)
+    private static async Task AddColumnIfMissingAsync(SqliteConnection connection, string column, CancellationToken cancellationToken, string sqlType = "TEXT")
     {
         await using (var probe = connection.CreateCommand())
         {
@@ -355,8 +373,8 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
         }
 
         await using var alter = connection.CreateCommand();
-        // 列名来自本类内部的固定字面量，不来自外部输入。
-        alter.CommandText = $"ALTER TABLE audit_event ADD COLUMN {column} TEXT;";
+        // 列名与类型均来自本类内部的固定字面量，不来自外部输入。
+        alter.CommandText = $"ALTER TABLE audit_event ADD COLUMN {column} {sqlType};";
         await alter.ExecuteNonQueryAsync(cancellationToken);
     }
     private static string? OptionalString(SqliteDataReader reader, int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);

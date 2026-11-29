@@ -1,97 +1,164 @@
-# RelayLink
+<div align="center">
+  <img src="src/RelayLink.AdminWeb/public/relaylink-icon.svg" alt="RelayLink icon" width="56" height="56">
+  <h1>RelayLink</h1>
+  <p>
+    <strong>Self-hosted reverse TCP, unicast UDP, and HTTP(S) proxy built on .NET 10.</strong><br />
+    Zero inbound firewall ports on private networks. Centralized channel config. Default end-to-end TLS for peer access.
+  </p>
+  <p>
+    <a href="https://relaylink.lazyworkshop.site/en/">Website</a> ·
+    <a href="#quick-start">Quick Start</a> ·
+    <a href="#how-it-works">Architecture</a> ·
+    <a href="#security-model--explicit-boundaries">Security &amp; Boundaries</a> ·
+    <a href="docs/releases/README.md">Releases</a> ·
+    <a href="README.zh-CN.md">简体中文</a>
+  </p>
+</div>
 
-<img src="src/RelayLink.AdminWeb/public/relaylink-icon.svg" alt="RelayLink 项目图标" width="48" height="48">
+---
 
-RelayLink 是基于 .NET 的反向 TCP / UDP 代理，用于让云端内网应用访问分布在不同内网中的 TCP 或 UDP 服务，例如 SQL Server 的固定 TCP 端口。部署在内网的 Windows、Linux 或 macOS Agent 主动连接服务端，不需要为 Agent 所在网络开放公网入站端口。
+## Why RelayLink?
 
-## 连接模式
+In multi-branch environments, customer deployments, and hybrid clouds, databases (`SQL Server :1433`), remote desktops (`RDP :3389`), and internal web apps sit behind NATs and strict firewalls where opening inbound ports or deploying a full mesh VPN is not an option.
 
-- **云端访问内网目标**：云端应用连接服务端的内网代理端口；服务端通过已认证 Agent 建立数据隧道，由 Agent 连接对应的内网目标。
-- **客户端授权互访**：访问方 Agent 在本机 `127.0.0.1` 提供入口，经服务端转发到被访问方 Agent。被访问通道可以限定为仅授权客户端访问；两端始终使用访问密钥校验，业务流默认使用内层 TLS，也可由管理员按通道明确关闭加密。关闭后由服务端明文中继，服务端可读取未经业务自身加密的内容。
+**RelayLink** is a focused, auditable network pipe—not a mesh VPN and not a black-box SaaS:
 
-两种模式支持 TCP 字节流和单播 UDP 报文，不解析或修改 SQL/TDS 内容。UDP 按来源地址和端口隔离会话，通过现有 TCP 数据隧道转发，保留报文边界并空闲回收；UDP 设计与兼容性见 [UDP 转发](docs/design/udp-forwarding.md)。客户端互访的本机入口端口由访问方 Agent 在配置范围内选择，并在端口冲突时轮换。
+- **Outbound-only Agents**: Windows, Linux, and macOS Agents dial out to the Server. Private networks need **zero inbound ports**.
+- **Centralized Server Control**: Clients, channels, access mappings, source-IP security groups, and traffic/audit logs live on the Server—never scattered in local Agent tunnel configs.
+- **Explicit Security Posture**: Separate control (`7443/tcp`, TLS by default) and data (`7444/tcp`) planes, per-client credentials, and default inner TLS between Agents.
 
-Server 兼容 v3 Agent 的 TCP 连接，可先升级服务端；UDP 需要相关 Agent 支持 v4，HTTP/HTTPS 需要支持 v5（见 [发布说明](docs/releases/README.md) 与 [UDP 使用指南](docs/operations/udp-forwarding.md)）。
+## Key Capabilities
 
-## 主要能力
+- **Two Access Modes**
+  - **Cloud-to-Private**: Cloud applications connect to a proxy port on the Server, which opens a dedicated data tunnel through the authenticated Agent to the private target.
+  - **Authorized Agent-to-Agent**: A caller Agent exposes a local `127.0.0.1` loopback endpoint and routes through the Server by default (`relayOnly`). Both ends enforce access-key validation; inner TLS is enabled by default (and can be explicitly disabled per channel by an admin for raw TCP/UDP compatibility). For authorized raw TCP and unicast UDP channels, admins can opt in to `preferDirect` ([DES-011](docs/design/peer-direct-and-relay.md))—using authenticated encrypted **QUIC** or plaintext **ICE-TCP** direct transport with automatic same-mode relay fallback, Server-hosted STUN, strict probe CIDR/rate budgets, and SQLite lease recovery. HTTP(S) and automation loopback targets remain `relayOnly`.
+- **Multi-Protocol Engine (Wire v3–v5)**
+  - **TCP Streams**: Raw byte forwarding with half-close semantics, backpressure handling, and keepalive support (compatible back to v3 TCP Agents).
+  - **Unicast UDP (v4)**: Source-isolated UDP sessions encapsulated over TCP tunnels with datagram boundary preservation (`65507`-byte limit) and idle cleanup.
+  - **HTTP/HTTPS Reverse Proxy (v5)**: YARP/Kestrel virtual hosting inside the target Agent with Host/Origin policy enforcement, WebSocket & streaming support, public TLS terminated at the target Agent, and mandatory inner TLS for HTTP peer access.
+- **Multi-Server Cross-Platform Agent**
+  - Runs natively as a **Windows Service**, **Linux `systemd` service**, or **macOS `launchd` daemon** (Intel & Apple Silicon).
+  - Connect one Agent to multiple independent Servers via single-server JSON import on the local Agent UI (`http://127.0.0.1:18081/`), with per-profile isolation, disable/re-enable toggles, and one-click URL/address copy.
+- **Observability, Security Groups & Assisted Updates**
+  - React + TypeScript Admin Web UI (`http://127.0.0.1:18080/`) with anonymous read-only status/traffic view and authenticated admin management.
+  - SQLite-backed minute-level traffic history and connection/login audit logs, plus application-layer source-IP/CIDR security groups on standard channels.
+  - **Assisted Updates (`v0.1.0-rc.17`)**: Server checks public releases (default `LazyWorkshopCreate/RelayLink`), caches & verifies `SHA256SUMS` in protected storage, pushes aligned update metadata to Agents, serves packages over `:7444` under 30s atomic leases and rate limits, and generates platform-matched external upgrade commands—deliberately avoiding silent in-process self-updaters.
+- **AI-Ready Automation & 6-Language Data-Plane SDKs**
+  - Optional loopback-HTTPS Automation API (off by default), `relaylink` CLI, and `relaylink-admin` Agent Skill (`skills/relaylink-admin/SKILL.md`) featuring one-time pairing codes (`USER_CODE`), human approval in the Admin UI, and a 4-tier risk model (Read, Controlled Write, Structural Change Request, and Auth actions blocked from CLI).
+  - Zero-dependency Data-Plane SDKs across **C#/.NET**, **Python**, **TypeScript**, **Go**, **Java**, and **Rust** ([SDK documentation](sdk/README.md)) sharing a cross-language error & conformance contract (`contract/`).
 
-- 每个 Agent 使用独立客户端 ID 和密钥认证；通道及访问映射由服务端集中管理，认证后下发。
-- 控制连接与按业务连接建立的数据隧道使用独立服务端端口。控制连接默认使用 TLS；普通代理数据通道完成绑定后直接复制原始 TCP 字节，不提供链路加密。客户端授权互访要求控制 TLS；Agent 间业务流默认建立内层 TLS，关闭通道加密后则以明文中继。
-- 服务端管理页面支持匿名只读查看状态、通道和流量历史；管理员登录后可管理客户端、通道、访问映射、普通通道来源 IP 安全组、审计日志以及可选 AI 自动化配对/变更审批。
-- 可选 AI 自动化管理面（默认关闭，仅回环 HTTPS）与 `relaylink` CLI / Skill 通过授权互访接入；另提供面向数据面入口的六语言 SDK（C#/.NET、Python、TypeScript、Go、Java、Rust，见 [SDK 说明](sdk/README.md)）。
-- Agent 提供本机状态页，展示通道和可用的访问方地址，并通过导入服务端 JSON 新增或修改连接项；连接项可停用、重新启用或删除。Windows 使用 Windows Service，Linux 使用 systemd，macOS 使用 launchd 托管。
-- Agent 本机页可打开并复制已就绪的 HTTP/HTTPS 互访 URL，并为普通 TCP 与单播 UDP 互访入口显示和复制本机访问地址。参见[从 Agent 本机页连接互访入口](docs/operations/installation-and-usage.md#71-从-agent-本机页连接互访入口)。
+## How It Works
 
-## 组成与边界
+```mermaid
+flowchart LR
+    subgraph Cloud["Cloud / Server Side"]
+        APP["Cloud App"]
+        SRV["RelayLink Server<br/>Control :7443 (TLS) · Data :7444"]
+        APP -->|"Proxy Port (TCP / UDP / HTTPS)"| SRV
+    end
 
-服务端支持 Linux 与 Windows，Agent 支持 Windows、Linux 与 macOS（Intel 和 Apple Silicon）。后端使用 C# / .NET，服务端管理页面与 Agent 本机页面分别使用 React 和 TypeScript。控制与数据入口只应对 Agent 开放；普通数据入口为明文 TCP，敏感业务必须使用业务自身 TLS 或受保护的网络链路。普通通道可用应用层安全组限制来源 IP；部署环境的安全组或防火墙仍须限制业务端口及管理页面的可达范围。
+    subgraph PrivateA["Private Network A (Outbound Only)"]
+        AGA["Target Agent<br/>Windows / Linux / macOS"]
+        TGT["SQL Server :1433<br/>RDP :3389 · HTTP(S)"]
+        AGA -->|"Control + On-Demand Data Tunnels"| SRV
+        AGA --> TGT
+    end
 
-RelayLink 不提供 UDP 广播/组播、VPN/IP 层组网或 P2P 打洞，也不替代目标服务自身的身份认证。TCP 连接中断后不会重放业务请求或恢复原连接。
+    subgraph PrivateB["Private Network B (Optional Peer Caller)"]
+        CALLER["Caller App / 6-Lang SDK / CLI"]
+        AGB["Caller Agent<br/>Loopback 127.0.0.1:&lt;port&gt;"]
+        CALLER --> AGB
+        AGB -->|"Inner TLS Ciphertext Relay (Default)"| SRV
+        AGB <-.->|"Optional P2P Direct (QUIC / ICE-TCP)"| AGA
+    end
+```
 
-新增 HTTP/HTTPS 反向代理模式（协议 v5）：公网与加密互访均由目标 Agent 的 YARP/Kestrel 虚拟入口执行 Host/Origin 策略，保留原始 TCP/UDP。公网浏览器 TLS 在目标 Agent 终止，HTTP 互访强制保留内层 TLS；配置、证书与升级方式见 [HTTP 使用指南](docs/operations/http-reverse-proxy.md)，实际验证及边界见 [验收记录](docs/testing/http-reverse-proxy-verification.md)。
+1. **Outbound Registration**: Each Agent connects outbound to Server `:7443` using its own client ID, secret, and embedded CA trust.
+2. **Central Distribution**: After authentication, the Server pushes channel and mapping configuration to the Agent; changes immediately revoke affected sessions.
+3. **On-Demand Tunnels**: Incoming traffic triggers a dedicated data tunnel over `:7444` bound by a one-time 32-byte token, cleanly separating control metadata from raw payload forwarding.
 
-## 快速开始
+## Quick Start
 
-Linux Docker 主机可使用 `pwsh ./scripts/start-server-compose.ps1 -AgentServerHost <Agent 可达地址>` 一键构建并启动服务端；也可原生部署到 Linux 或 Windows。随后在管理页面创建客户端、下载专属 Agent 配置并安装 Agent，待客户端在线后添加通道。完整步骤见[安装与使用指南](docs/operations/installation-and-usage.md)，Compose 参数和数据目录见 [Docker Compose 部署说明](deploy/docker/README.md)。
+> For production hardening, TLS certificate setup, and native service templates, read the [Installation & Usage Guide](docs/operations/installation-and-usage.md).
 
-## 仓库结构
+1. **Start the Server** (fastest path on Linux with Docker Engine, Compose v2, and PowerShell 7):
+   ```powershell
+   pwsh ./scripts/start-server-compose.ps1 -AgentServerHost tunnel.example.com
+   ```
+   Replace `tunnel.example.com` with the DNS name or IP reachable by your Agents. Or grab prebuilt archives for Linux/Windows/macOS from [GitHub Releases](https://github.com/LazyWorkshopCreate/RelayLink/releases).
+2. **Create a Client**: Open the Admin UI (`http://127.0.0.1:18080/`), sign in, create a dedicated client for each Agent, and download its single-server JSON configuration.
+3. **Install & Pair the Agent**: Install on Windows (Inno Setup installer or archive), Linux (`systemd`), or macOS (`launchd`) using the downloaded config. Local Agent status is at `http://127.0.0.1:18081/`.
+4. **Add Channels & Peer Mappings**: Once the client shows online, create a TCP, unicast UDP, or HTTP/HTTPS channel—or add an authorized peer mapping on the caller Agent.
+
+## Positioning & Comparison
+
+| Approach | Primary Role | Where It Fits vs. RelayLink |
+|---|---|---|
+| **Mesh VPNs** | Full IP-layer / subnet networking across nodes | Ideal when you want virtual NICs and L3 routing. RelayLink avoids virtual adapters and routes only explicitly configured service ports. |
+| **Classic Port Tunneling (`frp` / `ssh -R`)** | Flexible CLI / agent-side tunnel forwarding | General-purpose tools that can also be extended for larger setups. RelayLink centralizes client/channel config, access mappings, traffic history, and audit logs on the Server. |
+| **RelayLink** | Self-hosted reverse app/port relay | Built for centrally managed, auditable TCP/UDP/HTTP(S) access into locked-down private networks with zero inbound ports and optional Agent-to-Agent E2E TLS. |
+
+## Security Model & Explicit Boundaries
+
+RelayLink is transparent about what it guarantees and what it intentionally leaves out:
+
+- **Control vs. Data Encryption**: Control connections use TLS by default (`7443/tcp`). **Standard (cloud-to-private) TCP and UDP data tunnels forward raw bytes without transport-layer encryption**—sensitive workloads must enable their own TLS (e.g., SQL Server TLS) or run over a protected network link. Application-layer source-IP security groups do not replace encryption.
+- **Peer-to-Peer Inner TLS**: Authorized Agent-to-Agent channels establish inner TLS between Agents by default; HTTP(S) peer access always enforces inner TLS. Disabling encryption is only available explicitly per raw TCP/UDP channel, exposing payload to the relay Server unless encrypted by the application.
+- **What RelayLink Does NOT Do**:
+  - No VPN / TUN-TAP / IP-layer routing.
+  - No SQL/TDS protocol parsing or credential substitution—target service auth remains untouched.
+  - No UDP broadcast/multicast or SQL Browser dynamic port rewriting.
+  - No TCP session replay/recovery across disconnects.
+  - **Peer Routing & P2P Direct Scope**: Opt-in per-channel `preferDirect` ([DES-011](docs/design/peer-direct-and-relay.md) / [ADR-0043](docs/adr/0043-peer-direct-with-relay-fallback.md)) supports encrypted QUIC and plaintext ICE-TCP direct paths on authorized raw TCP/UDP with automatic same-mode Server relay fallback; channels default to `relayOnly`, HTTP(S)/automation channels always enforce `relayOnly`, private IP probing requires explicit `peerDirect.allowedCidrs` allowlisting, and Linux QUIC direct requires `libmsquic`. Verified across LAN (Windows ↔ Ubuntu 24.04) and public cloud WAN (Tencent Cloud Tokyo ↔ Silicon Valley `direct_quic` TCP/UDP hole-punching across stateful firewalls, plus automatic encrypted-relay fallback from restricted/proxied NAT paths); dual symmetric carrier NATs without cone mapping fall back to relay automatically.
+  - Windows Agent installers/archives and macOS archives are currently **unsigned and unnotarized**—always verify `SHA256SUMS` before installing or upgrading.
+
+## Repository Structure
 
 ```text
 RelayLink/
-├── RelayLink.slnx                   .NET 解决方案
-├── .github/workflows/               GitHub Actions 流水线
-├── website/                         GitHub Pages 静态产品与文档网站源码
+├── RelayLink.slnx                      # .NET 10 solution
+├── website/                            # Static bilingual product & docs site (GitHub Pages)
 ├── src/
-│   ├── RelayLink.Server/            服务端、管理 API 与回环自动化管理面
-│   ├── RelayLink.Agent/             Windows/Linux/macOS Agent
-│   ├── RelayLink.Agent.ConfigMigrator/ Agent 启动前配置转换器
-│   ├── RelayLink.Protocol/          协议与消息模型
-│   ├── RelayLink.Transport/         TCP、TLS 与流量转发
-│   ├── RelayLink.Logging/           服务端与 Agent 共用的文件日志
-│   ├── RelayLink.AutomationClient/  CLI 共用的自动化管理客户端
-│   ├── RelayLink.Cli/               自动化管理命令行工具（relaylink）
-│   ├── RelayLink.Sdk/               C#/.NET 数据面入口发现与传输 SDK
-│   ├── RelayLink.AdminWeb/          React 服务端管理前端
-│   └── RelayLink.AgentWeb/          React Agent 本机前端
-├── sdk/                             Python/TypeScript/Go/Java/Rust 数据面 SDK
-├── skills/relaylink-admin/          随 CLI 提供的运维 agent skill
-├── contract/                        自动化 OpenAPI、错误码与跨语言一致性契约
-├── tests/                           单元与集成测试
-├── tools/                           模拟目标与模拟调用方
-├── config/examples/                 脱敏配置示例
-├── deploy/                          Docker、Linux、Windows、macOS 部署资源
-├── scripts/                         构建、本地验收与验证脚本
-└── docs/                            需求、设计及开发文档
+│   ├── RelayLink.Server/               # Server, Admin API & loopback Automation API
+│   ├── RelayLink.Agent/                # Windows / Linux / macOS Agent + YARP HTTP host
+│   ├── RelayLink.Agent.ConfigMigrator/ # Pre-start config migrator
+│   ├── RelayLink.Protocol/             # Wire protocol frames, DTOs, errors & SemVer helpers
+│   ├── RelayLink.Transport/            # TCP, TLS, UDP-over-TCP & stream forwarding
+│   ├── RelayLink.Logging/              # Shared Serilog structured file logging
+│   ├── RelayLink.AutomationClient/     # Shared client library for CLI & .NET automation
+│   ├── RelayLink.Cli/                  # Automation CLI (`relaylink`)
+│   ├── RelayLink.Sdk/                  # C#/.NET Data-Plane SDK (netstandard2.0/net8.0/net10.0)
+│   ├── RelayLink.AdminWeb/             # React + TypeScript Admin Web UI
+│   └── RelayLink.AgentWeb/             # React + TypeScript Agent local Web UI
+├── sdk/                                # Python, TypeScript, Go, Java, Rust Data-Plane SDKs
+├── skills/relaylink-admin/             # AI Agent Skill (`SKILL.md` + CLI wrapper)
+├── contract/                           # OpenAPI, error codes & cross-language conformance spec
+├── tests/                              # xUnit unit & integration tests (incl. Peer TLS)
+├── tools/                              # Simulated targets & callers
+├── config/examples/                    # Sanitized configuration examples
+├── deploy/                             # Docker, Linux, Windows & macOS deployment templates
+├── scripts/                            # Build, local acceptance & verification scripts
+└── docs/                               # Requirements, design specs, ADRs & test evidence
 ```
 
-各目录的详细职责见[仓库目录规划](docs/development/repository-layout.md)。
+Detailed directory ownership is documented in [Repository Layout](docs/development/repository-layout.md).
 
-## 开源项目与第三方组件
+## Tech Stack & Third-Party Components
 
-| 组件 | 说明 |
+| Component | Usage |
 |---|---|
-| [.NET / ASP.NET Core](https://dotnet.microsoft.com/en-us/apps/aspnet)、`Microsoft.Extensions.Hosting.WindowsServices`、`Microsoft.Extensions.Hosting.Systemd` | 服务端与 Agent 的运行框架、管理 API、Windows Service/systemd 托管；macOS Agent 由 launchd 启动同一 Generic Host 程序 |
-| [Microsoft.Data.Sqlite](https://www.nuget.org/packages/Microsoft.Data.Sqlite/) | 服务端分钟流量历史与审计日志的 SQLite 持久化 |
-| [Serilog](https://serilog.net/)、[Serilog.Sinks.File](https://github.com/serilog/serilog-sinks-file) | 服务端与 Agent 的结构化文件日志；普通日志自动轮转清理，错误日志永久保留 |
-| [React / React DOM](https://react.dev/) | 管理页面的组件与浏览器渲染 |
-| [Radix Dialog](https://www.radix-ui.com/primitives/docs/components/dialog)、[Lucide](https://lucide.dev/) | 管理页面的弹窗交互与图标 |
-| [TypeScript](https://www.typescriptlang.org/)、[Vite](https://vite.dev/)、[Node.js](https://nodejs.org/)、[pnpm](https://pnpm.io/) | 前端类型检查、依赖管理和静态资源构建；发布后的服务端和 Agent 不需要 Node.js 或 pnpm |
-| [xUnit.net](https://xunit.net/)、[Vitest](https://vitest.dev/)、[Testing Library](https://testing-library.com/)、[jsdom](https://github.com/jsdom/jsdom)、[Prettier](https://prettier.io/) | .NET 与前端测试、浏览器环境模拟及代码格式检查 |
-| [Inno Setup](https://jrsoftware.org/isinfo.php) | 生成 Windows Agent 安装包；不作为服务运行依赖 |
+| [.NET 10 / ASP.NET Core](https://dotnet.microsoft.com/en-us/apps/aspnet), `WindowsServices`, `Systemd`, [YARP](https://microsoft.github.io/reverse-proxy/) | Server & Agent runtime, management APIs, native service hosting, target-Agent HTTP/HTTPS reverse proxy |
+| [Microsoft.Data.Sqlite](https://www.nuget.org/packages/Microsoft.Data.Sqlite/) | Minute-level traffic history and audit log persistence |
+| [Serilog](https://serilog.net/) | Structured rolling file logs (routine logs rotated; error logs retained) |
+| [React](https://react.dev/), [TypeScript](https://www.typescriptlang.org/), [Vite](https://vite.dev/), [Radix Dialog](https://www.radix-ui.com/), [Lucide](https://lucide.dev/) | AdminWeb & AgentWeb frontends (Node.js/pnpm required only at build time) |
+| [xUnit.net](https://xunit.net/), [Vitest](https://vitest.dev/), [Testing Library](https://testing-library.com/), [Prettier](https://prettier.io/) | .NET and frontend test suites & formatting checks |
+| [Inno Setup](https://jrsoftware.org/isinfo.php) | Windows Agent installer packaging (build-time only) |
 
-## 文档
+## Documentation
 
-- [产品网站](https://lazyworkshopcreate.github.io/RelayLink/)
-- [文档索引](docs/README.md)
-- [需求与功能边界](docs/requirements/README.md)
-- [技术设计](docs/design/technical-design.md)
-- [HTTP/HTTPS 反向代理设计](docs/design/http-reverse-proxy.md)
-- [客户端安全互访设计](docs/design/agent-to-agent.md)
-- [配置示例](config/examples/)
-- [安装与使用指南](docs/operations/installation-and-usage.md)
-- [Docker Compose 部署](deploy/docker/README.md)
-- [Linux 部署说明](deploy/linux/README.md)
-- [Windows 部署与 Agent 安装包](deploy/windows/README.md)
-- [macOS Agent 部署](deploy/macos/README.md)
-- [GitHub Actions 流水线](docs/development/ci.md)
-- [贡献指南](CONTRIBUTING.md)
+- **Product Website**: [relaylink.lazyworkshop.site/en/](https://relaylink.lazyworkshop.site/en/)
+- **Documentation Index**: [docs/README.md](docs/README.md) (Chinese repository originals; [website](https://relaylink.lazyworkshop.site/en/) provides English navigation & release notes)
+- **Guides**: [Installation & Usage](docs/operations/installation-and-usage.md) · [UDP Forwarding](docs/operations/udp-forwarding.md) · [HTTP/HTTPS Reverse Proxy](docs/operations/http-reverse-proxy.md)
+- **Architecture & Security**: [Technical Design](docs/design/technical-design.md) · [Agent-to-Agent Security](docs/design/agent-to-agent.md) · [AI Automation & SDKs](docs/design/ai-automation-and-sdk.md) · [SDK Overview](sdk/README.md)
+- **Deployment**: [Docker Compose](deploy/docker/README.md) · [Linux](deploy/linux/README.md) · [Windows](deploy/windows/README.md) · [macOS](deploy/macos/README.md)
+- **Project**: [Releases](docs/releases/README.md) · [Examples](config/examples/) · [CI Pipeline](docs/development/ci.md) · [Contributing](CONTRIBUTING.md)

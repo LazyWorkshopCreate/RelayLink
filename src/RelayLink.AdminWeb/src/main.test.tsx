@@ -855,4 +855,125 @@ describe('管理控制台', () => {
         await user.click(screen.getByRole('button', { name: '下载配置' }));
         await screen.findByText('未找到客户端 TLS 信任材料。');
     });
+
+    it('支持设置互访通道优先直连、锁定 HTTP 仅中继并展示实时直连路径', async () => {
+        const calls = fakeApi(false);
+        const user = userEvent.setup();
+        render(<App />);
+        await screen.findByText('测试节点');
+        await user.click(screen.getByRole('button', { name: /未登录/ }));
+        await user.type(screen.getByRole('textbox', { name: '用户名' }), 'admin');
+        await user.type(screen.getByLabelText('密码'), 'test-password');
+        await user.click(screen.getByRole('button', { name: '登录' }));
+
+        const card = screen.getByText('测试节点').closest('article')!;
+        await user.click(within(card).getByRole('button', { name: '添加通道' }));
+        await user.type(screen.getByRole('textbox', { name: '通道 ID' }), 'direct-db');
+        await user.type(screen.getByRole('textbox', { name: '显示名称' }), '直连通道');
+        await user.click(screen.getByRole('checkbox', { name: /仅允许授权客户端互访/ }));
+        const policySelect = screen.getByRole('combobox', { name: '互访路由策略' });
+        expect(policySelect).toHaveProperty('value', 'relayOnly');
+        await user.selectOptions(policySelect, 'preferDirect');
+        await user.click(screen.getByRole('button', { name: '保存并下发' }));
+        await screen.findByText('直连通道');
+
+        expect(calls.find((c) => c.path.endsWith('/channels') && c.method === 'POST')?.body).toHaveProperty(
+            'peerRoutingPolicy',
+            'preferDirect',
+        );
+        expect(within(screen.getByText('直连通道').closest('tr')!).getByText(/优先直连/)).toBeTruthy();
+
+        cleanup();
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (input: string | URL | Request) => {
+                const url =
+                    typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+                const path = new URL(url, 'http://localhost').pathname;
+                if (path === '/api/v1/admin/session')
+                    return new Response(JSON.stringify({ authenticated: false }));
+                if (path === '/api/v1/dashboard/snapshot')
+                    return new Response(
+                        JSON.stringify({
+                            snapshotTimeUtc: '2026-04-01T00:00:00Z',
+                            page: 1,
+                            pageSize: 100,
+                            total: 1,
+                            overview: {
+                                statsSinceUtc: '2026-04-01T00:00:00Z',
+                                snapshotTimeUtc: '2026-04-01T00:00:00Z',
+                                clientsOnline: 1,
+                                clientsTotal: 1,
+                                channelsAvailable: 1,
+                                channelsTotal: 1,
+                                activeConnections: 1,
+                                bytesToTarget: 0,
+                                bytesToCaller: 0,
+                                peerCiphertextToTarget: 0,
+                                peerCiphertextToCaller: 0,
+                            },
+                            clients: [
+                                {
+                                    clientId: 'node-a',
+                                    displayName: '节点 A',
+                                    tags: [],
+                                    enabled: true,
+                                    online: true,
+                                    maxConnections: 100,
+                                    maxPendingConnections: 20,
+                                    channels: [
+                                        {
+                                            channelId: 'ch-direct',
+                                            displayName: '直连服务',
+                                            tags: [],
+                                            enabled: true,
+                                            authorizedClientsOnly: true,
+                                            endToEndEncryptionEnabled: true,
+                                            peerRoutingPolicy: 'preferDirect',
+                                            available: false,
+                                            listenAddress: '0.0.0.0',
+                                            listenPort: 19000,
+                                            targetHost: '127.0.0.1',
+                                            targetPort: 19001,
+                                            maxConnections: 100,
+                                            targetConnectTimeoutSeconds: 10,
+                                            pendingConnections: 0,
+                                            activeConnections: 1,
+                                            bytesToTarget: 0,
+                                            bytesToCaller: 0,
+                                            peerCiphertextToTarget: 0,
+                                            peerCiphertextToCaller: 0,
+                                        },
+                                    ],
+                                    mappings: [],
+                                },
+                            ],
+                        }),
+                    );
+                if (path === '/api/v1/clients/node-a/channels/ch-direct/connections')
+                    return new Response(
+                        JSON.stringify({
+                            connections: [
+                                {
+                                    connectionId: '11111111-1111-1111-1111-111111111111',
+                                    kind: 'end-to-end',
+                                    state: 'direct',
+                                    transportPath: 'direct_quic',
+                                    endToEndEncryptionEnabled: true,
+                                    source: 'caller-a',
+                                    startedAtUtc: '2026-04-01T00:00:00Z',
+                                    bytesToTarget: 512,
+                                    bytesToCaller: 1024,
+                                },
+                            ],
+                        }),
+                    );
+                return new Response(JSON.stringify({}));
+            }),
+        );
+        render(<App />);
+        await screen.findByText('直连服务');
+        await user.click(screen.getByTitle('查看此通道当前连接'));
+        await screen.findByText(/直连中 · 直连 QUIC/);
+    });
 });

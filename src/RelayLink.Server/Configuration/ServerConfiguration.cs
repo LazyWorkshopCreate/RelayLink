@@ -15,6 +15,44 @@ public sealed record ServerConfiguration(
     public AuditConfiguration? Audit { get; init; }
     public AutomationConfiguration? Automation { get; init; }
     public UpdateConfiguration? Update { get; init; }
+    public PeerDirectConfiguration? PeerDirect { get; init; }
+}
+
+public sealed record PeerDirectConfiguration
+{
+    public bool Enabled { get; init; } = true;
+    public int ProbeTimeoutMs { get; init; } = 3000;
+    public int LeaseDurationSeconds { get; init; } = 30;
+    public int LeaseRenewIntervalSeconds { get; init; } = 10;
+    public string? StunListenAddress { get; init; }
+    public int StunListenPort { get; init; }
+    public IReadOnlyList<string> StunServers { get; init; } = [];
+    public IReadOnlyList<string> AllowedCidrs { get; init; } = [];
+    public IReadOnlyList<string> AllowedPortRanges { get; init; } = [];
+    public int MaxProbesPerMinutePerPeer { get; init; } = 60;
+    public int MaxConcurrentProbesPerPeer { get; init; } = 8;
+    public int MaxProbesPerMinutePerDestIp { get; init; } = 30;
+    public int MaxConcurrentProbesPerDestIp { get; init; } = 4;
+    public int MaxUnauthenticatedPlaintextTcpAccepts { get; init; } = 16;
+
+    public RelayLink.Protocol.PeerDirectPolicySnapshot ToPolicySnapshot(string? defaultStunHost)
+    {
+        var stunList = new List<string>(StunServers);
+        if (stunList.Count == 0 && StunListenPort > 0 && !string.IsNullOrWhiteSpace(defaultStunHost))
+            stunList.Add($"{defaultStunHost}:{StunListenPort}");
+        return new RelayLink.Protocol.PeerDirectPolicySnapshot(
+            AllowedCidrs,
+            AllowedPortRanges,
+            ProbeTimeoutMs,
+            LeaseDurationSeconds,
+            LeaseRenewIntervalSeconds,
+            stunList,
+            MaxProbesPerMinutePerPeer,
+            MaxConcurrentProbesPerPeer,
+            MaxProbesPerMinutePerDestIp,
+            MaxConcurrentProbesPerDestIp,
+            MaxUnauthenticatedPlaintextTcpAccepts);
+    }
 }
 
 public sealed record AuditConfiguration(string FilePath, int RetentionDays = 90);
@@ -112,6 +150,7 @@ public sealed record ChannelConfiguration(
     public IReadOnlyList<string> Tags { get; init; } = [];
     public bool AuthorizedClientsOnly { get; init; }
     public bool EndToEndEncryptionEnabled { get; init; } = true;
+    public string PeerRoutingPolicy { get; init; } = RelayLink.Protocol.PeerRoutingPolicies.RelayOnly;
     public string? SecurityGroupId { get; init; }
     public string? AccessSecret { get; init; }
     [JsonIgnore]
@@ -134,6 +173,7 @@ public sealed record ChannelConfiguration(
         TargetConnectTimeoutSeconds == other.TargetConnectTimeoutSeconds &&
         AuthorizedClientsOnly == other.AuthorizedClientsOnly &&
         EndToEndEncryptionEnabled == other.EndToEndEncryptionEnabled &&
+        PeerRoutingPolicy == other.PeerRoutingPolicy &&
         SecurityGroupId == other.SecurityGroupId &&
         AccessSecret == other.AccessSecret;
 }

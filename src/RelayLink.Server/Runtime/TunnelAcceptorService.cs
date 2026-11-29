@@ -166,6 +166,10 @@ public sealed class TunnelAcceptorService(
                     session.ProtocolVersion = writer.ProtocolVersion;
                     session.MappingEncryptionStatus = session.ProtocolVersion >= 5 && register.MappingEncryptionStatus;
                     session.RelayControlReady = session.ProtocolVersion == 5 && stream is SslStream { IsAuthenticated: true, IsEncrypted: true } && register.RelayControlReady;
+                    var serverDirect = runtime.Configuration.Server.PeerDirect;
+                    var serverDirectEnabled = serverDirect is not { Enabled: false };
+                    session.PeerDirectQuicReady = session.RelayControlReady && serverDirectEnabled && register.PeerDirectQuicReady;
+                    session.PeerDirectPlainTcpReady = session.RelayControlReady && serverDirectEnabled && register.PeerDirectPlainTcpReady;
                     session.AttachControlWriter(writer);
                     if (!runtime.Configuration.Clients.TryGetValue(session.ClientId, out var currentConfig) || !currentConfig.Enabled)
                     {
@@ -175,11 +179,17 @@ public sealed class TunnelAcceptorService(
                     }
                     clientConfiguration = currentConfig;
                     var (snapshot, configVersion) = ConfigurationSnapshotFactory.Create(clientConfiguration, runtime.Configuration, session);
+                    var directPolicy = (session.PeerDirectQuicReady || session.PeerDirectPlainTcpReady)
+                        ? (serverDirect ?? new PeerDirectConfiguration()).ToPolicySnapshot(clientConfiguration.AgentServerHost ?? runtime.Configuration.Server.Tunnel.DefaultAgentServerHost)
+                        : null;
                     await writer.WriteAsync(new Frame(FrameType.RegisterAccepted, JsonProtocolSerializer.Serialize(new RegisterAcceptedMessage(session.SessionId, configVersion, snapshot, runtime.Configuration.Server.Tunnel.HeartbeatIntervalSeconds, runtime.Configuration.Server.Tunnel.HeartbeatTimeoutSeconds)
                     {
                         HalfCloseDrainTimeoutSeconds = runtime.Configuration.Server.Limits.HalfCloseDrainTimeoutSeconds,
                         TcpIdleTimeoutSeconds = runtime.Configuration.Server.Limits.TcpIdleTimeoutSeconds,
                         RelayControlReady = session.RelayControlReady,
+                        PeerDirectQuicReady = session.PeerDirectQuicReady,
+                        PeerDirectPlainTcpReady = session.PeerDirectPlainTcpReady,
+                        PeerDirectPolicy = directPolicy,
                         UpdateCapability = session.UpdateCapability,
                         ServerVersion = RelayLinkVersion.CurrentSemVer,
                         UpdateServiceState = updates.Enabled ? "enabled" : "disabled"
@@ -424,6 +434,15 @@ public sealed class TunnelAcceptorService(
             {
                 if (!session.RelayControlReady) throw new ProtocolException("Relay controls were not negotiated.");
                 peerRelays.ReportSetup(session, frame.Type, JsonProtocolSerializer.Deserialize<PeerRelaySignal>(frame.Payload.Span));
+                continue;
+            }
+
+            if (frame.Type is FrameType.PeerDirectCandidates or FrameType.PeerDirectReady or FrameType.PeerDirectTargetReady or
+                FrameType.PeerDirectCancel or FrameType.PeerDirectCancelAck or FrameType.PeerDirectLeaseRenew or FrameType.PeerDirectClosed)
+            {
+                if (!session.PeerDirectQuicReady && !session.PeerDirectPlainTcpReady)
+                    throw new ProtocolException("Peer direct controls were not negotiated.");
+                await peerRelays.HandleDirectFrameAsync(session, frame, cancellationToken);
                 continue;
             }
 

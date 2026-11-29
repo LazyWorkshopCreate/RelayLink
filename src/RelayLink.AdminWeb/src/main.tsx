@@ -57,6 +57,16 @@ function relayMode(encrypted?: boolean | null) {
     return encrypted === true ? '加密中继' : encrypted === false ? '明文中继' : '加密状态未知';
 }
 
+function transportPathLabel(path?: string | null) {
+    return path === 'direct_quic'
+        ? '直连 QUIC'
+        : path === 'direct_tcp'
+          ? '直连 TCP'
+          : path === 'relay'
+            ? '服务端中继'
+            : null;
+}
+
 function channelProtocol(channel: Channel) {
     return channel.applicationProtocol === 'http'
         ? (channel.entryScheme ?? 'http').toUpperCase()
@@ -1111,6 +1121,8 @@ export function App() {
                                                                         {relayMode(
                                                                             ch.endToEndEncryptionEnabled,
                                                                         )}
+                                                                        {ch.peerRoutingPolicy ===
+                                                                            'preferDirect' && ' · 优先直连'}
                                                                     </small>
                                                                 </>
                                                             ) : (
@@ -1213,6 +1225,11 @@ export function App() {
                                                                                     endToEndEncryptionEnabled:
                                                                                         ch.endToEndEncryptionEnabled !==
                                                                                         false,
+                                                                                    peerRoutingPolicy:
+                                                                                        ch.peerRoutingPolicy ===
+                                                                                        'preferDirect'
+                                                                                            ? 'preferDirect'
+                                                                                            : 'relayOnly',
                                                                                     securityGroupId:
                                                                                         ch.securityGroupId ||
                                                                                         '',
@@ -1299,6 +1316,8 @@ export function App() {
                                                                         }
                                                                     >
                                                                         {relayMode(encrypted)}
+                                                                        {mapping.peerRoutingPolicy ===
+                                                                            'preferDirect' && ' · 优先直连'}
                                                                     </small>
                                                                 </td>
                                                                 <td className="mono">
@@ -1998,33 +2017,72 @@ export function App() {
                                             securityGroupId: e.target.checked
                                                 ? ''
                                                 : channelDialog.form.securityGroupId,
+                                            peerRoutingPolicy: e.target.checked
+                                                ? channelDialog.form.peerRoutingPolicy
+                                                : 'relayOnly',
                                         },
                                     })
                                 }
                             />{' '}
-                            仅允许授权客户端互访（关闭云端监听，经服务端中继，两端校验访问密钥）
+                            仅允许授权客户端互访（关闭云端监听，经服务端中继或优先直连，两端校验访问密钥）
                         </label>
                         {channelDialog.form.authorizedClientsOnly && (
-                            <label className="check">
-                                <input
-                                    type="checkbox"
-                                    checked={
-                                        channelDialog.original?.applicationProtocol === 'http' ||
-                                        channelDialog.form.endToEndEncryptionEnabled
-                                    }
-                                    disabled={channelDialog.original?.applicationProtocol === 'http'}
-                                    onChange={(e) =>
-                                        setChannelDialog({
-                                            ...channelDialog,
-                                            form: {
-                                                ...channelDialog.form,
-                                                endToEndEncryptionEnabled: e.target.checked,
-                                            },
-                                        })
-                                    }
-                                />{' '}
-                                启用 Agent 间端到端加密（业务流使用内层 TLS）
-                            </label>
+                            <>
+                                <label className="field">
+                                    互访路由策略
+                                    <select
+                                        aria-label="互访路由策略"
+                                        value={
+                                            channelDialog.original?.applicationProtocol === 'http'
+                                                ? 'relayOnly'
+                                                : channelDialog.form.peerRoutingPolicy
+                                        }
+                                        disabled={channelDialog.original?.applicationProtocol === 'http'}
+                                        onChange={(e) =>
+                                            setChannelDialog({
+                                                ...channelDialog,
+                                                form: {
+                                                    ...channelDialog.form,
+                                                    peerRoutingPolicy:
+                                                        e.target.value === 'preferDirect'
+                                                            ? 'preferDirect'
+                                                            : 'relayOnly',
+                                                },
+                                            })
+                                        }
+                                    >
+                                        <option value="relayOnly">仅中继（默认）</option>
+                                        <option value="preferDirect">
+                                            优先直连（失败自动回退同模式中继）
+                                        </option>
+                                    </select>
+                                    <small>
+                                        {channelDialog.original?.applicationProtocol === 'http'
+                                            ? 'HTTP/HTTPS 代理通道固定使用服务端加密中继。'
+                                            : '优先直连需目标/访问端协商且符合探测白名单；协商失败时自动回退同等加密模式中继。'}
+                                    </small>
+                                </label>
+                                <label className="check">
+                                    <input
+                                        type="checkbox"
+                                        checked={
+                                            channelDialog.original?.applicationProtocol === 'http' ||
+                                            channelDialog.form.endToEndEncryptionEnabled
+                                        }
+                                        disabled={channelDialog.original?.applicationProtocol === 'http'}
+                                        onChange={(e) =>
+                                            setChannelDialog({
+                                                ...channelDialog,
+                                                form: {
+                                                    ...channelDialog.form,
+                                                    endToEndEncryptionEnabled: e.target.checked,
+                                                },
+                                            })
+                                        }
+                                    />{' '}
+                                    启用 Agent 间端到端加密（业务流使用内层 TLS / QUIC）
+                                </label>
+                            </>
                         )}
                         {channelDialog.form.authorizedClientsOnly &&
                             (channelDialog.original?.applicationProtocol === 'http' ? (
@@ -2238,9 +2296,13 @@ export function App() {
                                             </td>
                                             <td className="mono">{connection.source}</td>
                                             <td>
-                                                {connection.state === 'relaying' ? '转发中' : '建连中'}
+                                                {connection.state === 'direct'
+                                                    ? '直连中'
+                                                    : connection.state === 'relaying'
+                                                      ? '转发中'
+                                                      : '建连中'}
                                                 {connection.kind === 'end-to-end' &&
-                                                    ` · 授权互访（${relayMode(connection.endToEndEncryptionEnabled)}）`}
+                                                    ` · ${transportPathLabel(connection.transportPath) ?? '授权互访'}（${relayMode(connection.endToEndEncryptionEnabled)}）`}
                                             </td>
                                             <td>{time(connection.startedAtUtc)}</td>
                                             <td

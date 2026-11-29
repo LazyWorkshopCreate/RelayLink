@@ -42,5 +42,16 @@ public enum FrameType : byte
     UpdateDownloadRejected = 38,
     BindUpdateDownload = 39,
     UpdateDownloadAccepted = 40,
-    UpdateDownloadCancel = 41
+    UpdateDownloadCancel = 41,
+    PeerDirectStart = 42,
+    PeerDirectCandidates = 43,
+    PeerDirectReady = 44,
+    PeerDirectLeaseGrant = 45,
+    PeerDirectPrepare = 46,
+    PeerDirectTargetReady = 47,
+    PeerDirectCancel = 48,
+    PeerDirectCancelAck = 49,
+    PeerDirectLeaseRenew = 50,
+    PeerDirectRevoke = 51,
+    PeerDirectClosed = 52
 }

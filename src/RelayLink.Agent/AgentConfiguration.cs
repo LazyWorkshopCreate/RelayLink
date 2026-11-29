@@ -5,6 +5,15 @@ using System.Text;
 
 namespace RelayLink.Agent;
 
+public sealed record AgentPeerDirectConfiguration
+{
+    public bool Enabled { get; init; } = true;
+    public IReadOnlyList<string> AllowedCidrs { get; init; } = [];
+    public IReadOnlyList<string> AllowedPortRanges { get; init; } = [];
+    public IReadOnlyList<string> AllowedInterfaces { get; init; } = [];
+    public IReadOnlyList<string> StunServers { get; init; } = [];
+}
+
 public sealed record AgentConfiguration(string ServerHost, int ServerPort, string ClientId, string Secret, bool UseTls, string? TrustedCaPemPath, ReconnectConfiguration Reconnect)
 {
     public string ProfileId { get; init; } = "primary";
@@ -17,6 +26,7 @@ public sealed record AgentConfiguration(string ServerHost, int ServerPort, strin
     public int OutboundPortRangeStart { get; init; } = 20000;
     public int OutboundPortRangeEnd { get; init; } = 59999;
     public int DashboardPort { get; init; } = 18081;
+    public AgentPeerDirectConfiguration? PeerDirect { get; init; }
     [JsonIgnore]
     public string E2eIdentityPath { get; init; } = string.Empty;
     [JsonIgnore]
@@ -48,6 +58,7 @@ public static class AgentConfigurationLoader
 
             var secret = Convert.FromBase64String(configuration.Secret);
             if (secret.Length < 32) throw new AgentConfigurationException("Agent secret must be at least 32 bytes.");
+            AgentProcessConfigurationLoader.ValidateAgentPeerDirect(configuration.PeerDirect);
             var configurationDirectory = Path.GetDirectoryName(Path.GetFullPath(path))!;
             configuration = configuration with { E2eIdentityPath = Path.Combine(configurationDirectory, $"{configuration.ClientId}.e2e.pfx"), PortStatePath = Path.Combine(configurationDirectory, $"{configuration.ClientId}.ports.json") };
             if (!configuration.UseTls) return configuration;

@@ -19,6 +19,7 @@ public sealed class AgentStatus(AgentConfiguration configuration)
             channel.EndToEndEncryptionEnabled, channel.TargetHost, channel.TargetPort)
             {
                 TransportProtocol = channel.TransportProtocol, ApplicationProtocol = channel.ApplicationProtocol,
+                PeerRoutingPolicy = channel.AuthorizedClientsOnly ? (channel.PeerRoutingPolicy ?? PeerRoutingPolicies.RelayOnly) : PeerRoutingPolicies.RelayOnly,
                 HttpState = httpStates?.SingleOrDefault(state => state.ChannelId == channel.ChannelId)?.State,
                 EntryScheme = channel.Http is null ? null : channel.AuthorizedClientsOnly ? channel.Http.PeerEntryScheme : channel.Http.PublicEntryScheme
             }).ToArray();
@@ -27,6 +28,7 @@ public sealed class AgentStatus(AgentConfiguration configuration)
             byId.TryGetValue(mapping.MappingId, out var address) ? $"127.0.0.1:{address.LocalPort}" : null)
             {
                 TransportProtocol = mapping.TransportProtocol, ApplicationProtocol = mapping.ApplicationProtocol,
+                PeerRoutingPolicy = mapping.PeerRoutingPolicy ?? PeerRoutingPolicies.RelayOnly,
                 EndToEndEncryptionEnabled = mapping.EndToEndEncryptionEnabled ?? (mapping.ApplicationProtocol == "http" ? true : null),
                 HttpState = mapping.ApplicationProtocol == "http" ?
                     httpMappingStates?.GetValueOrDefault(mapping.MappingId) is { } state && state != "ready" ? state : address is null ? "unavailable" : "ready" : null,
@@ -54,6 +56,7 @@ public sealed record AgentChannelView(string ChannelId, string DisplayName, bool
 {
     public string TransportProtocol { get; init; } = "tcp";
     public string ApplicationProtocol { get; init; } = "raw";
+    public string PeerRoutingPolicy { get; init; } = PeerRoutingPolicies.RelayOnly;
     public string? HttpState { get; init; }
     public string? EntryScheme { get; init; }
 }
@@ -61,6 +64,7 @@ public sealed record AgentMappingView(string MappingId, bool Enabled, string Tar
 {
     public string TransportProtocol { get; init; } = "tcp";
     public string ApplicationProtocol { get; init; } = "raw";
+    public string PeerRoutingPolicy { get; init; } = PeerRoutingPolicies.RelayOnly;
     public string? HttpState { get; init; }
     public string? AccessUrl { get; init; }
     public bool? EndToEndEncryptionEnabled { get; init; }

@@ -13,13 +13,25 @@ const documents = new Map(await Promise.all(pages.map(async file => [file, new J
 const catalog = JSON.parse(await readFile(path.join(root, "website/content.json"), "utf8"));
 const versions = (await readdir(path.join(root, "docs/releases"))).filter(file => /^v\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?\.md$/i.test(file));
 
-test("every generated page has content, metadata, and a reciprocal language route", () => {
+test("every generated page has content, social metadata, and a reciprocal language route", async () => {
+    const ogImage = await stat(path.join(site, "assets/og-image.png"));
+    assert.ok(ogImage.size > 0, "assets/og-image.png missing or empty");
+    const cname = await readFile(path.join(site, "CNAME"), "utf8");
+    assert.equal(cname, "relaylink.lazyworkshop.site\n");
     assert.equal(pages.length, 2 * (5 + catalog.length + versions.length));
     for (const [file, document] of documents) {
         assert.equal(document.querySelectorAll("h1").length, 1, file);
         assert.ok(document.querySelector("main")?.textContent.trim(), file);
         assert.ok(document.title, file);
         assert.ok(document.querySelector('meta[name="description"]').content, file);
+        assert.ok(document.querySelector('meta[property="og:title"]')?.content, file);
+        assert.ok(document.querySelector('meta[property="og:description"]')?.content, file);
+        assert.equal(
+            document.querySelector('meta[property="og:image"]')?.content,
+            "https://relaylink.lazyworkshop.site/assets/og-image.png",
+            file,
+        );
+        assert.equal(document.querySelector('meta[name="twitter:card"]')?.content, "summary_large_image", file);
         assert.ok(document.querySelector('.main-nav [aria-current="page"]'), file);
         const value = document.querySelector(".language-link").getAttribute("href");
         const counterpart = path.resolve(path.dirname(file), value, "index.html");
@@ -28,7 +40,7 @@ test("every generated page has content, metadata, and a reciprocal language rout
         assert.equal(path.resolve(path.dirname(counterpart), other.querySelector(".language-link").getAttribute("href"), "index.html"), file);
         assert.ok(!document.documentElement.innerHTML.includes("{{"), file);
         const source = document.querySelector(".repository-source");
-        if (source) assert.match(source.getAttribute("href"), /^https:\/\/github.com\/LazyWorkshopCreate\/RelayLink\/blob\/main\//, file);
+        if (source) assert.match(source.getAttribute("href"), /^https:\/\/github\.com\/LazyWorkshopCreate\/RelayLink\/blob\/main\//, file);
         for (const anchor of document.querySelectorAll('a[target="_blank"]')) {
             const rel = new Set((anchor.getAttribute("rel") ?? "").split(/\s+/).filter(Boolean));
             assert.ok(rel.has("noopener") && rel.has("noreferrer"), `${file}: target=_blank missing noopener noreferrer`);
@@ -56,7 +68,7 @@ test("all local navigation, anchors, images, and scripts resolve under a project
     assert.deepEqual(errors, []);
 });
 
-test("home stays concise and release details retain every source section and item", async () => {
+test("home stays concise, English home has no untranslated Chinese, and release details stay complete", async () => {
     for (const prefix of ["", "en/"]) {
         const home = documents.get(path.join(site, prefix, "index.html"));
         assert.equal(home.querySelector(".steps, .release-feed, .prose"), null);
@@ -71,22 +83,58 @@ test("home stays concise and release details retain every source section and ite
             assert.equal(detail.querySelector(".prose script, .prose iframe, .prose [onclick]"), null);
         }
     }
+
+    const enHomeClone = documents.get(path.join(site, "en/index.html")).body.cloneNode(true);
+    enHomeClone.querySelector(".language-link")?.remove();
+    assert.doesNotMatch(enHomeClone.textContent, /[\u4e00-\u9fff]/, "English home page contains untranslated Chinese");
+
+    const enOverview = documents.get(path.join(site, "en/docs/overview/index.html"));
+    assert.equal(enOverview.querySelector(".prose")?.getAttribute("lang"), "en");
+    assert.equal(enOverview.querySelector(".source-note"), null);
+
+    const zhOverview = documents.get(path.join(site, "docs/overview/index.html"));
+    assert.equal(zhOverview.querySelector(".prose")?.getAttribute("lang"), "zh-CN");
+
+    for (const file of ["install.md", "install.zh-CN.md"]) {
+        const md = await stat(path.join(site, file));
+        assert.ok(md.size > 0, `${file} missing or empty`);
+    }
+    for (const prefix of ["", "en/"]) {
+        const quickstart = documents.get(path.join(site, prefix, "guides/quickstart/index.html"));
+        assert.ok(quickstart.getElementById("agent-install"), `${prefix}quickstart missing #agent-install`);
+        assert.ok(quickstart.querySelector('[data-copy-target="agent-prompt-text"]'), `${prefix}quickstart missing prompt copy button`);
+        assert.ok(quickstart.getElementById("guide"), `${prefix}quickstart missing #guide`);
+    }
+    const enQuickstartClone = documents.get(path.join(site, "en/guides/quickstart/index.html")).body.cloneNode(true);
+    enQuickstartClone.querySelector(".language-link")?.remove();
+    assert.doesNotMatch(enQuickstartClone.textContent, /[\u4e00-\u9fff]/, "English quickstart page contains untranslated Chinese");
 });
 
-test("legacy bookmarks redirect and quick-start interactions work without content fetching", async () => {
+test("legacy bookmarks redirect, quick-start steps toggle, and topology tabs switch modes", async () => {
     const script = await readFile(path.join(site, "assets/app.js"), "utf8");
     assert.match(script, /'#guide': 'guides\/'/);
     assert.match(script, /'#docs': 'docs\/'/);
     assert.match(script, /'#updates': 'releases\/'/);
-    const dom = new JSDOM(await readFile(path.join(site, "guides/quickstart/index.html"), "utf8"), { runScripts: "outside-only" });
-    assert.equal(dom.window.document.querySelectorAll(".step-panel[hidden]").length, 0);
-    dom.window.eval(script);
-    const button = dom.window.document.querySelector('[aria-controls="step-2-panel"]');
+
+    const quickstartDom = new JSDOM(await readFile(path.join(site, "guides/quickstart/index.html"), "utf8"), { runScripts: "outside-only" });
+    assert.equal(quickstartDom.window.document.querySelectorAll(".step-panel[hidden]").length, 0);
+    quickstartDom.window.eval(script);
+    const button = quickstartDom.window.document.querySelector('[aria-controls="step-2-panel"]');
     button.click();
     assert.equal(button.getAttribute("aria-expanded"), "true");
-    assert.equal(dom.window.document.getElementById("step-2-panel").hidden, false);
-    assert.equal(dom.window.document.getElementById("step-1-panel").hidden, true);
-    dom.window.close();
+    assert.equal(quickstartDom.window.document.getElementById("step-2-panel").hidden, false);
+    assert.equal(quickstartDom.window.document.getElementById("step-1-panel").hidden, true);
+    quickstartDom.window.close();
+
+    const homeDom = new JSDOM(await readFile(path.join(site, "index.html"), "utf8"), { runScripts: "outside-only" });
+    homeDom.window.eval(script);
+    const peerTab = homeDom.window.document.querySelector('[data-topo-tab="peer"]');
+    assert.ok(peerTab, "missing topology peer tab");
+    peerTab.click();
+    assert.equal(peerTab.getAttribute("aria-selected"), "true");
+    assert.equal(homeDom.window.document.querySelector('[data-topo-panel="peer"]').hidden, false);
+    assert.equal(homeDom.window.document.querySelector('[data-topo-panel="cloud"]').hidden, true);
+    homeDom.window.close();
 });
 
 test("UDP pages expose usage, limits, draft status, and release compatibility", () => {
@@ -99,7 +147,8 @@ test("UDP pages expose usage, limits, draft status, and release compatibility", 
         assert.match(home.querySelector(".hero-udp-note").textContent, /rc\.9/);
         assert.match(home.querySelector(".hero-udp-note").textContent, /v3/);
         const guide = documents.get(path.join(site, prefix, "guides/udp-forwarding/index.html"));
-        for (const term of ["v3/v4", "rc.9", "60", "65507", "32", "广播", "组播", "SQL Browser", "rc.8"]) assert.ok(guide.querySelector(".prose").textContent.includes(term), term);
+        const localizedUdpTerms = prefix === "" ? ["广播", "组播"] : ["broadcast", "multicast"];
+        for (const term of ["v3/v4", "rc.9", "60", "65507", "32", ...localizedUdpTerms, "SQL Browser", "rc.8"]) assert.ok(guide.querySelector(".prose").textContent.includes(term), term);
         for (const [slug, status] of [["udp-forwarding", "Draft"], ["udp-requirements", "Draft"], ["udp-tunnels", "Proposed"]]) {
             const article = documents.get(path.join(site, prefix, `docs/${slug}/index.html`));
             assert.ok(article.querySelector(".prose").textContent.includes(status), slug);
@@ -122,5 +171,23 @@ test("HTTP reverse proxy, AI automation, and six-language SDK pages exist in bot
         const sdkDoc = documents.get(path.join(site, prefix, "docs/sdk/index.html"));
         assert.ok(sdkDoc, `${prefix}docs/sdk missing`);
         assert.ok(sdkDoc.querySelector(".prose")?.textContent.includes("Rust"));
+    }
+});
+
+test("all English pages are natively translated without CJK characters or source notes", () => {
+    for (const [file, document] of documents) {
+        const rel = path.relative(site, file).split(path.sep).join("/");
+        if (!rel.startsWith("en/")) continue;
+        assert.equal(document.querySelector(".source-note"), null, `${rel} unexpectedly shows .source-note`);
+        const prose = document.querySelector(".prose");
+        if (prose) assert.equal(prose.getAttribute("lang"), "en", `${rel} .prose lang is not en`);
+        const clone = document.body.cloneNode(true);
+        clone.querySelector(".language-link")?.remove();
+        if (rel === "en/docs/overview/index.html") {
+            for (const anchor of clone.querySelectorAll("a")) {
+                if (anchor.textContent.trim() === "简体中文") anchor.remove();
+            }
+        }
+        assert.doesNotMatch(clone.textContent, /[\u4e00-\u9fff]/, `${rel} contains untranslated Chinese characters`);
     }
 });

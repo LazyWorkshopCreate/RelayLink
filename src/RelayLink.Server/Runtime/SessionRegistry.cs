@@ -127,6 +127,8 @@ public sealed class Session(Guid sessionId, string clientId, DateTimeOffset conn
     internal void EndUpdateCheck() => Volatile.Write(ref checkingUpdate, 0);
     public byte ProtocolVersion { get; set; } = ProtocolConstants.Version;
     public bool RelayControlReady { get; internal set; }
+    public bool PeerDirectQuicReady { get; internal set; }
+    public bool PeerDirectPlainTcpReady { get; internal set; }
     public bool MappingEncryptionStatus { get; internal set; }
     private FrameWriter? ControlWriter { get; set; }
     private long expectedPongSequence;

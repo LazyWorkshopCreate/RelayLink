@@ -29,10 +29,44 @@ document.querySelectorAll(".step > button").forEach((button) => {
     });
 });
 
-document.querySelectorAll("[data-copy]").forEach((button) => {
+const topoTabs = [...document.querySelectorAll("[data-topo-tab]")];
+const topoPanels = [...document.querySelectorAll("[data-topo-panel]")];
+
+const activateTopologyTab = (mode) => {
+    topoTabs.forEach((tab) => {
+        const isActive = tab.dataset.topoTab === mode;
+        tab.classList.toggle("active", isActive);
+        tab.setAttribute("aria-selected", String(isActive));
+        tab.setAttribute("tabindex", isActive ? "0" : "-1");
+    });
+    topoPanels.forEach((panel) => {
+        const isActive = panel.dataset.topoPanel === mode;
+        panel.hidden = !isActive;
+        panel.classList.toggle("active", isActive);
+    });
+};
+
+topoTabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => activateTopologyTab(tab.dataset.topoTab));
+    tab.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowRight" && event.key !== "ArrowLeft") return;
+        event.preventDefault();
+        const nextIndex = event.key === "ArrowRight"
+            ? (index + 1) % topoTabs.length
+            : (index - 1 + topoTabs.length) % topoTabs.length;
+        topoTabs[nextIndex].focus();
+        activateTopologyTab(topoTabs[nextIndex].dataset.topoTab);
+    });
+});
+
+document.querySelectorAll("[data-copy], [data-copy-target]").forEach((button) => {
     button.addEventListener("click", async () => {
+        const text = button.dataset.copyTarget
+            ? document.getElementById(button.dataset.copyTarget)?.textContent?.trim() ?? ""
+            : button.dataset.copy ?? "";
+        if (!text) return;
         try {
-            await navigator.clipboard.writeText(button.dataset.copy);
+            await navigator.clipboard.writeText(text);
             const previous = button.textContent;
             button.textContent = document.documentElement.lang === "en" ? "Copied" : "已复制";
             window.setTimeout(() => (button.textContent = previous), 1600);
@@ -41,7 +75,6 @@ document.querySelectorAll("[data-copy]").forEach((button) => {
         }
     });
 });
-
 
 // Preserve bookmarks from the former single-page site.
 const legacyRoutes = { '#guide': 'guides/', '#docs': 'docs/', '#updates': 'releases/' };

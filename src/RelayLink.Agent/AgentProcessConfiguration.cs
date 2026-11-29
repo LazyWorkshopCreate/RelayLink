@@ -12,6 +12,7 @@ public sealed record AgentProcessConfiguration
     public int OutboundPortRangeStart { get; init; } = 20000;
     public int OutboundPortRangeEnd { get; init; } = 59999;
     public int MaxConnections { get; init; } = 2000;
+    public AgentPeerDirectConfiguration? PeerDirect { get; init; }
     public IReadOnlyList<AgentServerProfile> Servers { get; init; } = [];
 }
 
@@ -29,6 +30,7 @@ public sealed record AgentServerProfile
     public int MaxConnections { get; init; } = 100;
     public int MaxPendingConnections { get; init; } = 20;
     public ReconnectConfiguration? Reconnect { get; init; }
+    public AgentPeerDirectConfiguration? PeerDirect { get; init; }
 }
 
 public static class AgentProcessConfigurationLoader
@@ -69,6 +71,7 @@ public static class AgentProcessConfigurationLoader
             DashboardPort = process.DashboardPort,
             OutboundPortRangeStart = process.OutboundPortRangeStart,
             OutboundPortRangeEnd = process.OutboundPortRangeEnd,
+            PeerDirect = profile.PeerDirect ?? process.PeerDirect,
             E2eIdentityPath = Path.Combine(state, "identity.pfx"),
             PortStatePath = Path.Combine(state, "ports.json")
         };
@@ -96,11 +99,13 @@ public static class AgentProcessConfigurationLoader
                 !RelayLink.Protocol.UpdateAssets.IsRepository(update.TrustedRepository)) ||
             configuration.MaxConnections is < 1 or > 100000 || configuration.Servers is null)
             throw new AgentConfigurationException("Agent process settings contain invalid values.");
+        ValidateAgentPeerDirect(configuration.PeerDirect);
 
         var identities = new HashSet<string>(StringComparer.Ordinal);
         long allocated = 0;
         foreach (var server in configuration.Servers)
         {
+            ValidateAgentPeerDirect(server?.PeerDirect);
             if (server is null || !Identifier.IsMatch(server.ProfileId ?? string.Empty) ||
                 !identities.Add(server.ProfileId!) ||
                 !Identifier.IsMatch(server.ClientId ?? string.Empty) ||
@@ -138,6 +143,34 @@ public static class AgentProcessConfigurationLoader
         }
         if (allocated > configuration.MaxConnections)
             throw new AgentConfigurationException("Server profile connection limits exceed the Agent process limit.");
+    }
+
+    internal static void ValidateAgentPeerDirect(AgentPeerDirectConfiguration? direct)
+    {
+        if (direct is null) return;
+        foreach (var cidr in direct.AllowedCidrs)
+        {
+            if (string.IsNullOrWhiteSpace(cidr) || !System.Net.IPNetwork.TryParse(cidr, out _))
+                throw new AgentConfigurationException($"Invalid PeerDirect allowedCidr '{cidr}'.");
+        }
+        foreach (var range in direct.AllowedPortRanges)
+        {
+            if (!IsValidPortRange(range))
+                throw new AgentConfigurationException($"Invalid PeerDirect port range '{range}'.");
+        }
+    }
+
+    private static bool IsValidPortRange(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var dash = value.IndexOf('-');
+        if (dash < 0)
+            return int.TryParse(value, out var single) && single is >= 1 and <= 65535;
+        return int.TryParse(value[..dash], out var start) &&
+               int.TryParse(value[(dash + 1)..], out var end) &&
+               start is >= 1 and <= 65535 &&
+               end is >= 1 and <= 65535 &&
+               start <= end;
     }
 
     private static void RejectDuplicates(JsonElement element)

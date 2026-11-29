@@ -54,6 +54,7 @@ export type Channel = {
     enabled: boolean;
     authorizedClientsOnly?: boolean;
     endToEndEncryptionEnabled?: boolean;
+    peerRoutingPolicy?: 'relayOnly' | 'preferDirect';
     securityGroupId?: string | null;
     available: boolean;
     peerState?: string | null;
@@ -80,6 +81,7 @@ export type Channel = {
 
 export type Mapping = {
     endToEndEncryptionEnabled?: boolean | null;
+    peerRoutingPolicy?: 'relayOnly' | 'preferDirect';
     applicationProtocol?: 'raw' | 'http';
     httpState?: string | null;
     entryScheme?: 'http' | 'https' | null;
@@ -99,6 +101,7 @@ export type SecurityGroupForm = { id: string; name: string; entries: string };
 export type HistorySample = { timestampUtc: string; bytesToTarget: number; bytesToCaller: number };
 export type LiveConnection = {
     endToEndEncryptionEnabled?: boolean | null;
+    transportPath?: 'relay' | 'direct_quic' | 'direct_tcp' | null;
     connectionId: string;
     kind: string;
     state: string;
@@ -128,6 +131,8 @@ export type AuditRow = {
     durationMs?: number;
     bytesToTarget: number;
     bytesToCaller: number;
+    transportPath?: 'relay' | 'direct_quic' | 'direct_tcp' | null;
+    encrypted?: boolean | null;
 };
 
 export type AuditPage = { total: number; events: AuditRow[] };
@@ -242,6 +247,7 @@ export type ChannelForm = {
     udpIdleTimeoutSeconds?: number;
     authorizedClientsOnly: boolean;
     endToEndEncryptionEnabled: boolean;
+    peerRoutingPolicy: 'relayOnly' | 'preferDirect';
     securityGroupId: string;
 };
 
@@ -275,6 +281,7 @@ export const emptyChannel: ChannelForm = {
     udpIdleTimeoutSeconds: 60,
     authorizedClientsOnly: false,
     endToEndEncryptionEnabled: true,
+    peerRoutingPolicy: 'relayOnly',
     securityGroupId: '',
 };
 

@@ -231,6 +231,92 @@ public sealed class ConfigurationLoader
         if (server.Audit is not null && server.Audit is not { FilePath: { Length: > 0 }, RetentionDays: >= 1 and <= 3650 })
             throw new ConfigurationException("Audit configuration is invalid.");
         ValidateAutomation(server);
+        ValidatePeerDirect(server);
+    }
+
+    private static void ValidatePeerDirect(ServerConfiguration server)
+    {
+        if (server.PeerDirect is not { } direct) return;
+        if (direct.ProbeTimeoutMs is < 500 or > 15_000)
+            throw new ConfigurationException("PeerDirect probeTimeoutMs must be between 500 and 15000.");
+        if (direct.LeaseDurationSeconds is < 5 or > 300)
+            throw new ConfigurationException("PeerDirect leaseDurationSeconds must be between 5 and 300.");
+        if (direct.LeaseRenewIntervalSeconds < 1 || direct.LeaseRenewIntervalSeconds >= direct.LeaseDurationSeconds)
+            throw new ConfigurationException("PeerDirect leaseRenewIntervalSeconds must be at least 1 and less than leaseDurationSeconds.");
+        if (direct.MaxProbesPerMinutePerPeer is < 1 or > 10_000 ||
+            direct.MaxConcurrentProbesPerPeer is < 1 or > 256 ||
+            direct.MaxProbesPerMinutePerDestIp is < 1 or > 10_000 ||
+            direct.MaxConcurrentProbesPerDestIp is < 1 or > 256 ||
+            direct.MaxUnauthenticatedPlaintextTcpAccepts is < 1 or > 256)
+            throw new ConfigurationException("PeerDirect rate/concurrency limits are invalid.");
+        if (direct.StunListenPort != 0)
+        {
+            ValidatePort(direct.StunListenPort, "PeerDirect STUN");
+            var listenAddress = string.IsNullOrWhiteSpace(direct.StunListenAddress) ? server.Tunnel.ListenAddress : direct.StunListenAddress;
+            if (!IPAddress.TryParse(listenAddress, out _))
+                throw new ConfigurationException("PeerDirect stunListenAddress must be a valid IP address.");
+        }
+        else if (!string.IsNullOrWhiteSpace(direct.StunListenAddress) && !IPAddress.TryParse(direct.StunListenAddress, out _))
+        {
+            throw new ConfigurationException("PeerDirect stunListenAddress must be a valid IP address.");
+        }
+        if (direct.AllowedCidrs is null || direct.AllowedCidrs.Count > 128)
+            throw new ConfigurationException("PeerDirect allowedCidrs is invalid.");
+        foreach (var cidr in direct.AllowedCidrs)
+        {
+            if (string.IsNullOrWhiteSpace(cidr) || !IPNetwork.TryParse(cidr, out _))
+                throw new ConfigurationException($"Invalid PeerDirect allowedCidr '{cidr}'.");
+        }
+        if (direct.AllowedPortRanges is null || direct.AllowedPortRanges.Count > 64)
+            throw new ConfigurationException("PeerDirect allowedPortRanges is invalid.");
+        foreach (var range in direct.AllowedPortRanges)
+        {
+            if (!TryParsePortRange(range))
+                throw new ConfigurationException($"Invalid PeerDirect port range '{range}'.");
+        }
+        if (direct.StunServers is null || direct.StunServers.Count > 16)
+            throw new ConfigurationException("PeerDirect stunServers is invalid.");
+        foreach (var stun in direct.StunServers)
+        {
+            if (!TryParseHostPort(stun))
+                throw new ConfigurationException($"Invalid PeerDirect STUN server '{stun}'.");
+        }
+    }
+
+    internal static bool TryParsePortRange(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var dash = value.IndexOf('-');
+        if (dash < 0)
+            return int.TryParse(value, out var single) && single is >= 1 and <= 65535;
+        return int.TryParse(value[..dash], out var start) &&
+               int.TryParse(value[(dash + 1)..], out var end) &&
+               start is >= 1 and <= 65535 &&
+               end is >= 1 and <= 65535 &&
+               start <= end;
+    }
+
+    internal static bool TryParseHostPort(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return false;
+        var trimmed = value.Trim();
+        int port;
+        string host;
+        if (trimmed.StartsWith('['))
+        {
+            var close = trimmed.IndexOf(']');
+            if (close < 2 || close + 2 > trimmed.Length || trimmed[close + 1] != ':') return false;
+            host = trimmed[1..close];
+            if (!IPAddress.TryParse(host, out _) || !int.TryParse(trimmed[(close + 2)..], out port)) return false;
+        }
+        else
+        {
+            var colon = trimmed.LastIndexOf(':');
+            if (colon <= 0 || colon + 1 >= trimmed.Length) return false;
+            host = trimmed[..colon];
+            if (!int.TryParse(trimmed[(colon + 1)..], out port)) return false;
+        }
+        return port is >= 1 and <= 65535 && IsValidAgentServerHost(host);
     }
 
     /// <summary>
@@ -282,10 +368,11 @@ public sealed class ConfigurationLoader
         foreach (var channel in client.Channels)
         {
             if (!IsLoopbackOrUnspecifiedHost(channel.TargetHost) || channel.TargetPort != automation.Port) continue;
-            if (channel.AuthorizedClientsOnly && channel.EndToEndEncryptionEnabled && channel.ApplicationProtocol == "raw")
+            if (channel.AuthorizedClientsOnly && channel.EndToEndEncryptionEnabled && channel.ApplicationProtocol == "raw" &&
+                channel.PeerRoutingPolicy == RelayLink.Protocol.PeerRoutingPolicies.RelayOnly)
                 continue;
             throw new ConfigurationException(
-                $"Channel {client.ClientId}/{channel.ChannelId} targets the automation port {automation.Port} via loopback but is not an authorized-peer channel with end-to-end encryption ({context}). Only authorizedClientsOnly=true with endToEndEncryptionEnabled=true and applicationProtocol=raw may reach the automation endpoint.");
+                $"Channel {client.ClientId}/{channel.ChannelId} targets the automation port {automation.Port} via loopback but is not an authorized-peer channel with end-to-end encryption and relayOnly routing ({context}). Only authorizedClientsOnly=true with endToEndEncryptionEnabled=true, peerRoutingPolicy=relayOnly and applicationProtocol=raw may reach the automation endpoint.");
         }
     }
 
@@ -355,6 +442,11 @@ public sealed class ConfigurationLoader
                     RelayLink.Protocol.HttpProxyPolicy.ResolveWebSocketConnectionCap(channel.MaxConnections, channel.Http.MaxWebSocketConnections);
             }
             catch (ArgumentException exception) { throw new ConfigurationException(exception.Message); }
+            if (!RelayLink.Protocol.PeerRoutingPolicies.IsValid(channel.PeerRoutingPolicy))
+                throw new ConfigurationException($"Invalid peerRoutingPolicy for {client.ClientId}/{channel.ChannelId}.");
+            if (channel.PeerRoutingPolicy == RelayLink.Protocol.PeerRoutingPolicies.PreferDirect &&
+                (!channel.AuthorizedClientsOnly || channel.ApplicationProtocol != "raw"))
+                throw new ConfigurationException($"peerRoutingPolicy=preferDirect requires authorizedClientsOnly=true and applicationProtocol=raw for {client.ClientId}/{channel.ChannelId}.");
             if (channel.ApplicationProtocol == "http" && !server.Tunnel.TlsEnabled) throw new ConfigurationException("HTTP requires control TLS.");
             ValidateAddressAndPort(channel.ListenAddress, channel.ListenPort, $"channel {channel.ChannelId} listener");
             ValidatePort(channel.TargetPort, $"channel {channel.ChannelId} target");
@@ -419,6 +511,12 @@ public sealed class ConfigurationLoader
                     (server.Automation is { } automation && channel.ListenPort == automation.Port && EndpointsOverlap(channel.ListenAddress, automation.ListenAddress))))
                 {
                     throw new ConfigurationException($"Channel endpoint conflicts with a server endpoint: {endpoint}");
+                }
+                if (channel.TransportProtocol == "udp" && server.PeerDirect is { Enabled: true, StunListenPort: > 0 } direct)
+                {
+                    var stunAddress = string.IsNullOrWhiteSpace(direct.StunListenAddress) ? server.Tunnel.ListenAddress : direct.StunListenAddress;
+                    if (channel.ListenPort == direct.StunListenPort && EndpointsOverlap(channel.ListenAddress, stunAddress))
+                        throw new ConfigurationException($"Channel endpoint conflicts with PeerDirect STUN endpoint: {endpoint}");
                 }
             }
         }

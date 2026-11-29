@@ -44,7 +44,8 @@ public static class ConfigurationSnapshotFactory
                     UdpIdleTimeoutSeconds = channel.UdpIdleTimeoutSeconds,
                     AuthorizedClientsOnly = channel.AuthorizedClientsOnly,
                     EndToEndEncryptionEnabled = channel.EndToEndEncryptionEnabled,
-                    AccessSecret = channel.AuthorizedClientsOnly ? channel.AccessSecret : null
+                    AccessSecret = channel.AuthorizedClientsOnly ? channel.AccessSecret : null,
+                    PeerRoutingPolicy = protocolVersion >= 5 && channel.AuthorizedClientsOnly && channel.PeerRoutingPolicy == PeerRoutingPolicies.PreferDirect ? PeerRoutingPolicies.PreferDirect : null
                 }).ToArray())
         {
             OutboundMappings = client.OutboundMappings.OrderBy(mapping => mapping.MappingId, StringComparer.Ordinal)
@@ -56,7 +57,8 @@ public static class ConfigurationSnapshotFactory
                     ApplicationProtocol = Target(mapping)?.ApplicationProtocol ?? "raw",
                     Http = Target(mapping) is { Http: {} http } target ? new HttpPeerOptions(http.PeerEntryScheme, http.PeerAuthorityHost, HttpProxyPolicy.Hash(ToHttpSnapshot(target))) : null,
                     TransportProtocol = Target(mapping)?.TransportProtocol ?? "tcp",
-                    UdpIdleTimeoutSeconds = Target(mapping)?.UdpIdleTimeoutSeconds ?? 60
+                    UdpIdleTimeoutSeconds = Target(mapping)?.UdpIdleTimeoutSeconds ?? 60,
+                    PeerRoutingPolicy = protocolVersion >= 5 && Target(mapping)?.PeerRoutingPolicy == PeerRoutingPolicies.PreferDirect ? PeerRoutingPolicies.PreferDirect : null
                 }).ToArray()
         };
         return (snapshot, ConfigurationSnapshotHasher.Compute(snapshot, protocolVersion));

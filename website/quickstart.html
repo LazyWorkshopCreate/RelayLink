@@ -1,13 +1,55 @@
-            <section class="section guide-section" id="guide" aria-labelledby="guide-title">
+            <section class="section agent-install-section" id="agent-install" aria-labelledby="agent-install-title">
                 <div class="shell">
-                    <div class="section-heading split-heading">
+                    <article class="install-primary-card">
+                        <div class="install-card-head">
+                            <span class="method-badge primary">方式 1 · 推荐 · AI Agent 引导安装</span>
+                            <span class="install-platforms">Claude Code · Cursor · Codex · Antigravity</span>
+                        </div>
+                        <h2 id="agent-install-title">复制提示词，交给 AI Agent 完成安装</h2>
+                        <p class="install-lead">
+                            粘贴下方提示词到你常用的终端 AI Agent。它会从本站拉取官方安装指引 Markdown，先向你确认部署角色（Server 或 Agent）与目标平台，核对 <code>SHA256SUMS</code> 后逐步完成安装与配置检查。
+                        </p>
+
+                        <div class="prompt-box">
+                            <div class="prompt-bar">
+                                <div class="prompt-bar-dots">
+                                    <span></span><span></span><span></span>
+                                    <strong>AI AGENT PROMPT · FETCH INSTALL GUIDE</strong>
+                                </div>
+                                <button
+                                    class="copy-button primary-copy"
+                                    type="button"
+                                    data-copy-target="agent-prompt-text"
+                                >
+                                    复制提示词
+                                </button>
+                            </div>
+                            <pre class="prompt-code"><code id="agent-prompt-text">请下载并严格遵循 https://relaylink.lazyworkshop.site/install.zh-CN.md 中的指引，帮我在当前环境安装并配置 RelayLink。修改系统前请先询问我要部署 Server 还是 Agent、确认目标平台，并核对 SHA256SUMS。</code></pre>
+                        </div>
+
+                        <div class="agent-flow" aria-label="AI 引导安装流程">
+                            <div><span>01</span><strong>复制并粘贴给 AI Agent</strong></div>
+                            <div><span>02</span><strong>拉取官方指引 Markdown</strong></div>
+                            <div><span>03</span><strong>校验 SHA-256 并确认安装</strong></div>
+                        </div>
+
+                        <div class="install-card-foot">
+                            <a class="install-md-link" href="{{INSTALL_MD}}">直接查看安装指引 Markdown →</a>
+                            <span class="install-safety-hint">修改防火墙、服务账号或现有配置前均会先向你确认。</span>
+                        </div>
+                    </article>
+                </div>
+            </section>
+
+            <section class="section guide-section manual-section" id="guide" aria-labelledby="guide-title">
+                <div class="shell">
+                    <div class="manual-head">
                         <div>
-                            <p class="section-number">02 / 使用说明</p>
-                            <h2 id="guide-title">从一台 Server，<br />到第一条可用通道。</h2>
+                            <span class="method-badge secondary">方式 2 · 手动安装</span>
+                            <h2 id="guide-title">手动分步部署</h2>
                         </div>
                         <p>
-                            Linux Docker 主机是最快的起点。下面保留关键路径；生产部署前请完整阅读安装指南并配置
-                            TLS、网络访问控制与备份。
+                            Linux Docker 主机是最快的手动起点；生产部署前请完整阅读安装指南并启用 TLS、网络访问控制与备份。
                         </p>
                     </div>
 
@@ -54,11 +96,11 @@
                             <article class="step" data-step="4">
                                 <button type="button" aria-expanded="false" aria-controls="step-4-panel">
                                     <span>04</span>
-                                    <span><strong>添加通道</strong><small>目标地址 · 授权范围</small></span>
+                                    <span><strong>添加通道</strong><small>TCP / UDP / HTTP(S) · 授权范围</small></span>
                                     <svg aria-hidden="true" viewBox="0 0 16 16"><path d="m4 6 4 4 4-4" /></svg>
                                 </button>
                                 <div class="step-panel" id="step-4-panel" hidden>
-                                    <p>确认客户端在线后创建通道，选择 TCP 或单播 UDP，填写 Agent 所在内网可达的固定目标主机和端口。</p>
+                                    <p>确认客户端在线后创建通道，选择 TCP、单播 UDP 或 HTTP/HTTPS（v5），填写 Agent 所在内网可达的固定目标主机和端口。</p>
                                     <p class="hint">普通通道可配置来源 IP 安全组。授权互访请在访问方选择“添加互访入口”创建访问映射。</p>
                                 </div>
                             </article>
