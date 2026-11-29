@@ -17,7 +17,7 @@
 | `v0.1.0-rc.14` | `61ad904ebf8a825bc66c33e3cf65ca12bf2985df` |
 | `v0.1.0-rc.15` | `bd7c09c52d8515c5956009563fd5abe26d4910bc` |
 | `v0.1.0-rc.16` | `0615e4b4d3105ef3bfb3c3208e6592fd025fc3b7` |
-| `v0.1.0-rc.17` | `3b5e000ea7c9dd313e670d73bb09d5eadbccf891` |
+| `v0.1.0-rc.17` | `8210ea6ff8d0eb5e5598278e154d1d39f72aceab` |
 
 ## 公开适配
 

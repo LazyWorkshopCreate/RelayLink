@@ -98,13 +98,14 @@ public sealed class AgentUpdateTests
                 Assert.Equal(HttpStatusCode.OK, file.StatusCode);
                 Assert.Equal("attachment", file.Content.Headers.ContentDisposition?.DispositionType);
                 Assert.Equal(expected, await file.Content.ReadAsByteArrayAsync(token));
+                file.Dispose();
                 Assert.Equal("ready", snapshot.Download.State);
                 var command = Assert.Single(snapshot.Commands);
                 Assert.NotEqual("人工升级指引", command.Title);
                 Assert.Contains($"https://github.com/{Repository}/releases/tag/v{TargetVersion}", command.Command);
                 Assert.Equal(sha, snapshot.Download.Sha256);
-                using (var first = await coordinator.OpenFileAsync(TargetVersion, asset, token))
-                using (var second = await coordinator.OpenFileAsync(TargetVersion, asset, token))
+                using (var first = await OpenFileWhenReadyAsync(coordinator, TargetVersion, asset, token))
+                using (var second = await OpenFileWhenReadyAsync(coordinator, TargetVersion, asset, token))
                 {
                     Assert.NotNull(first);
                     Assert.NotNull(second);
@@ -397,6 +398,19 @@ public sealed class AgentUpdateTests
         {
             try { return await client.GetFromJsonAsync<JsonElement>("/api/v2/admin/session", token); }
             catch (HttpRequestException) when (!token.IsCancellationRequested) { await Task.Delay(50, token); }
+        }
+    }
+
+    private static async Task<UpdateFileRead?> OpenFileWhenReadyAsync(
+        AgentUpdateCoordinator coordinator,
+        string version,
+        string assetName,
+        CancellationToken token)
+    {
+        while (true)
+        {
+            try { return await coordinator.OpenFileAsync(version, assetName, token); }
+            catch (UpdateFileReadBusyException) when (!token.IsCancellationRequested) { await Task.Delay(25, token); }
         }
     }
 
