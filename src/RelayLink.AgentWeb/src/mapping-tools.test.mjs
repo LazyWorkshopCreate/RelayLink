@@ -1,6 +1,20 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { readFile } from "node:fs/promises";
+import { after, before, test } from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
 import { mappingPresence, mappingTools } from "./mapping-tools.ts";
+
+let vite;
+let MappingAddress;
+before(async () => {
+    vite = await createServer({
+        server: { middlewareMode: true, hmr: false, watch: null },
+    });
+    ({ MappingAddress } = await vite.ssrLoadModule("/src/MappingAddress.tsx"));
+});
+after(async () => vite?.close());
 
 const raw = {
     enabled: true,
@@ -37,15 +51,8 @@ test("counts bound raw entries and only usable HTTP entries on an online server"
     }
 });
 
-test("maps a raw TCP entry to native tools with an address-only RDP file", () => {
-    assert.deepEqual(mappingTools(raw, true), {
-        kind: "raw",
-        address: "127.0.0.1:13389",
-        sshUrl: "ssh://127.0.0.1:13389",
-        sshCommand: "ssh -p 13389 127.0.0.1",
-        rdpFile: "full address:s:127.0.0.1:13389\r\n",
-    });
-    assert.equal(mappingTools(raw, false).rdpFile, null);
+test("does not generate native SSH or RDP shortcuts for raw TCP entries", () => {
+    assert.equal(mappingTools(raw), null);
 });
 
 test("preserves and normalizes the URL for a ready HTTP entry", () => {
@@ -55,29 +62,23 @@ test("preserves and normalizes the URL for a ready HTTP entry", () => {
         httpState: "ready",
         accessUrl: "https://panel.example.test:13389/dashboard?view=home",
     };
-    assert.deepEqual(mappingTools(mapping, true), {
+    assert.deepEqual(mappingTools(mapping), {
         kind: "web",
         url: mapping.accessUrl,
     });
     assert.deepEqual(
-        mappingTools(
-            {
-                ...mapping,
-                localAddress: "127.0.0.1:443",
-                accessUrl: "https://panel.example.test:443",
-            },
-            true,
-        ),
+        mappingTools({
+            ...mapping,
+            localAddress: "127.0.0.1:443",
+            accessUrl: "https://panel.example.test:443",
+        }),
         { kind: "web", url: "https://panel.example.test/" },
     );
     assert.deepEqual(
-        mappingTools(
-            {
-                ...mapping,
-                accessUrl: "http://127.0.0.1:13389",
-            },
-            true,
-        ),
+        mappingTools({
+            ...mapping,
+            accessUrl: "http://127.0.0.1:13389",
+        }),
         { kind: "web", url: "http://127.0.0.1:13389/" },
     );
 });
@@ -93,7 +94,7 @@ test("rejects disabled, UDP and non-loopback mappings", () => {
         { ...raw, localAddress: "127.0.0.1:3389\n" },
         { ...raw, localAddress: "127.0.0.1:3389\r\nusername:s:another-user" },
     ]) {
-        assert.equal(mappingTools(input, true), null);
+        assert.equal(mappingTools(input), null);
     }
 });
 
@@ -124,6 +125,57 @@ test("rejects unready HTTP, unsafe URLs, control chars, non-loopback IPs and mis
         { ...mapping, accessUrl: "http://panel.example.test:013389" },
         { ...mapping, accessUrl: "http://panel.example.test:" },
     ]) {
-        assert.equal(mappingTools(input, true), null);
+        assert.equal(mappingTools(input), null);
     }
+});
+
+test("A120-A122 MappingAddress removes raw connection menu while keeping copy and web links", async () => {
+    const rawHtml = renderToStaticMarkup(
+        createElement(MappingAddress, { mapping: raw, serverOnline: true }),
+    );
+    assert.match(rawHtml, /TCP 127\.0\.0\.1:13389/);
+    assert.match(rawHtml, /aria-label="复制 127\.0\.0\.1:13389"/);
+    assert.doesNotMatch(
+        rawHtml,
+        /<details|连接方式|ssh:\/\/|复制 SSH 命令|下载 \.rdp|http:\/\/127\.0\.0\.1:13389|https:\/\/127\.0\.0\.1:13389/,
+    );
+
+    const udpHtml = renderToStaticMarkup(
+        createElement(MappingAddress, {
+            mapping: { ...raw, transportProtocol: "udp" },
+            serverOnline: true,
+        }),
+    );
+    assert.match(udpHtml, /UDP 127\.0\.0\.1:13389/);
+    assert.match(udpHtml, /aria-label="复制 127\.0\.0\.1:13389"/);
+    assert.match(udpHtml, /单播 UDP，请用 UDP 客户端连接/);
+    assert.doesNotMatch(udpHtml, /<details|连接方式/);
+
+    for (const url of [
+        "http://panel.example.test:13389/app",
+        "https://panel.example.test:13389/app",
+    ]) {
+        const webHtml = renderToStaticMarkup(
+            createElement(MappingAddress, {
+                mapping: {
+                    ...raw,
+                    applicationProtocol: "http",
+                    httpState: "ready",
+                    accessUrl: url,
+                },
+                serverOnline: true,
+            }),
+        );
+        assert.match(webHtml, new RegExp(`<a[^>]*href="${url}"`));
+        assert.match(webHtml, new RegExp(`aria-label="复制 ${url}"`));
+    }
+
+    const mainSource = await readFile(
+        new URL("./main.tsx", import.meta.url),
+        "utf8",
+    );
+    assert.doesNotMatch(
+        mainSource,
+        /supportsRdpLaunch|downloadRdpFile|连接方式|下载 \.rdp/,
+    );
 });

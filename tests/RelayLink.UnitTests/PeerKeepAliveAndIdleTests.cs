@@ -339,6 +339,7 @@ public sealed class PeerKeepAliveAndIdleTests
             new LimitsConfiguration(10, 5, 5, 5, 20, 30, 30),
             null)
         {
+            Update = new UpdateConfiguration { Enabled = false },
             Audit = new AuditConfiguration(Path.Combine(directory.Path, "audit.db"), 90)
         };
         return new ServerRuntime(new LoadedConfiguration(server, new Dictionary<string, ClientConfiguration>(StringComparer.Ordinal)

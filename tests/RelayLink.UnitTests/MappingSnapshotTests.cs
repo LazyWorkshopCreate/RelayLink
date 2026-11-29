@@ -38,6 +38,7 @@ public sealed class MappingSnapshotTests
         File.WriteAllText(serverPath, JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
+            update = new { enabled = false },
             tunnel = new
             {
                 listenAddress = "127.0.0.1",

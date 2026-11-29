@@ -14,6 +14,7 @@ public sealed record ServerConfiguration(
     public IReadOnlyList<SecurityGroupConfiguration> SecurityGroups { get; init; } = [];
     public AuditConfiguration? Audit { get; init; }
     public AutomationConfiguration? Automation { get; init; }
+    public UpdateConfiguration? Update { get; init; }
 }
 
 public sealed record AuditConfiguration(string FilePath, int RetentionDays = 90);

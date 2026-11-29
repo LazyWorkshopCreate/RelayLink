@@ -71,6 +71,7 @@ public sealed class AgentLocalDashboard : BackgroundService
     private readonly int dashboardPort;
     private readonly Func<IReadOnlyList<AgentServerRuntimeSnapshot>> snapshots;
     private readonly AgentProcessRuntime? runtime;
+    private readonly AgentUpdateCoordinator? updates;
     private readonly AgentLocalWriteSession writeSession;
     private readonly ILogger configurationAudit;
     private readonly ILoggerFactory? loggerFactory;
@@ -80,6 +81,7 @@ public sealed class AgentLocalDashboard : BackgroundService
         PropertyNameCaseInsensitive = false,
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
     };
+    private sealed record AgentUpdateDownloadRequest(string? ConfirmInsecureTransport);
     private string AdminCookie => $"relaylink-agent-local-write-{dashboardPort}";
 
     public AgentLocalDashboard(AgentConfiguration configuration, AgentStatus status)
@@ -90,8 +92,10 @@ public sealed class AgentLocalDashboard : BackgroundService
         snapshots = () => [new AgentServerRuntimeSnapshot(configuration.ProfileId, configuration.ServerHost, configuration.UseTls, true, status.Snapshot)];
     }
 
-    public AgentLocalDashboard(AgentProcessConfiguration configuration, AgentProcessRuntime runtime, AgentLocalWriteSession? writeSession = null, ILoggerFactory? loggerFactory = null)
+    public AgentLocalDashboard(AgentProcessConfiguration configuration, AgentProcessRuntime runtime, AgentLocalWriteSession? writeSession = null, ILoggerFactory? loggerFactory = null,
+        AgentUpdateCoordinator? updates = null)
     {
+        this.updates = updates;
         dashboardPort = configuration.DashboardPort;
         snapshots = () => runtime.Snapshot;
         this.runtime = runtime;
@@ -148,7 +152,7 @@ public sealed class AgentLocalDashboard : BackgroundService
             Single(snapshot => new AgentChannelsResponse(snapshot.ClientId, snapshot.Online, snapshot.UpdatedAtUtc, snapshot.Channels)));
         app.MapGet("/api/v1/mappings", () =>
             Single(snapshot => new AgentMappingsResponse(snapshot.ClientId, snapshot.Online, snapshot.UpdatedAtUtc, snapshot.OutboundMappings)));
-        app.MapGet("/api/v2/status", () => Results.Ok(new { supportsRdpLaunch = OperatingSystem.IsWindows(), servers = snapshots().Select(group => new
+        app.MapGet("/api/v2/status", () => Results.Ok(new { update = updates?.Snapshot(includeLocalDetails: false), servers = snapshots().Select(group => new
         {
             group.ProfileId, group.ServerHost, group.UseTls, group.Enabled, group.Status.ClientId, group.Status.Online, group.Status.UpdatedAtUtc,
             group.PendingConnections, group.ActiveConnections, group.CapacityRejected,
@@ -164,6 +168,46 @@ public sealed class AgentLocalDashboard : BackgroundService
         }).ToArray() }));
         // Kept for compatibility with builds that exposed the original unversioned aggregate endpoint.
         app.MapGet("/api/status", () => Single(snapshot => snapshot));
+        if (updates is not null)
+        {
+            app.MapGet("/api/v2/updates/status", () => Results.Ok(updates.Snapshot()));
+            app.MapGet("/api/v2/updates/files/{version}/{assetName}", async (string version, string assetName, HttpContext context) =>
+            {
+                try
+                {
+                    var file = await updates.OpenFileAsync(version, assetName, context.RequestAborted);
+                    if (file is null) return Results.NotFound();
+                    context.Response.RegisterForDispose(file);
+                    return Results.File(file.Stream, "application/octet-stream", assetName);
+                }
+                catch (UpdateFileReadBusyException) { return Results.StatusCode(StatusCodes.Status503ServiceUnavailable); }
+            });
+            app.MapPost("/api/v2/admin/updates/check", async (HttpContext context) =>
+            {
+                if (RequireWriteSession(context) is { } rejection) return rejection;
+                if (!updates.Enabled) return Results.Conflict(new { error = "update_disabled" });
+                return await updates.CheckAsync(context.RequestAborted) ? Results.Accepted(value: new { accepted = true }) : Results.Conflict(new { error = "no_update_source_or_cooldown" });
+            });
+            app.MapPost("/api/v2/admin/updates/download", async (HttpContext context) =>
+            {
+                if (RequireWriteSession(context) is { } rejection) return rejection;
+                AgentUpdateDownloadRequest? input;
+                try { input = await JsonSerializer.DeserializeAsync<AgentUpdateDownloadRequest>(context.Request.Body, AdminJsonOptions, context.RequestAborted); }
+                catch (JsonException) { return Results.BadRequest(new { error = "invalid_download_request" }); }
+                try { return Results.Accepted(value: new { jobId = updates.StartDownload(input?.ConfirmInsecureTransport) }); }
+                catch (AgentUpdateException exception)
+                {
+                    return exception.Code == "insecure_transport_confirmation_required"
+                        ? Results.BadRequest(new { error = exception.Code }) : Results.Conflict(new { error = exception.Code });
+                }
+            });
+            app.MapDelete("/api/v2/admin/updates/download", async (HttpContext context) =>
+            {
+                if (RequireWriteSession(context) is { } rejection) return rejection;
+                await updates.CancelAsync();
+                return Results.NoContent();
+            });
+        }
         if (runtime is not null)
         {
             app.MapGet("/api/v2/admin/session", (HttpContext context) =>

@@ -1,13 +1,23 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$AgentServerHost,
-    [string]$DataRoot = (Join-Path $PSScriptRoot '..\.local\docker-server'),
+    [string]$DataRoot = $(if ([string]::IsNullOrWhiteSpace($env:RELAYLINK_DOCKER_ROOT)) {
+        Join-Path $PSScriptRoot '..\.local\docker-server'
+    } else { $env:RELAYLINK_DOCKER_ROOT }),
+    [string[]]$ComposeFiles,
+    [string]$ProjectName,
+    [string]$EnvFile,
+    [switch]$Upgrade,
     [switch]$NoBuild
 )
 
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$composeFile = Join-Path $repositoryRoot 'deploy\docker\compose.yaml'
+if (-not $ComposeFiles) { $ComposeFiles = @(Join-Path $repositoryRoot 'deploy/docker/compose.yaml') }
+$composeArgs = @()
+foreach ($file in $ComposeFiles) { $composeArgs += @('-f', (Resolve-Path -LiteralPath $file).Path) }
+if ($ProjectName) { $composeArgs += @('--project-name', $ProjectName) }
+if ($EnvFile) { $composeArgs += @('--env-file', (Resolve-Path -LiteralPath $EnvFile).Path) }
 $templateFile = Join-Path $repositoryRoot 'deploy\docker\server.docker.example.json'
 $dataRootPath = [System.IO.Path]::GetFullPath($DataRoot)
 $configurationDirectory = Join-Path $dataRootPath 'config'
@@ -15,6 +25,9 @@ $clientsDirectory = Join-Path $configurationDirectory 'clients'
 $databaseDirectory = Join-Path $dataRootPath 'data'
 $logsDirectory = Join-Path $databaseDirectory 'logs'
 $configurationFile = Join-Path $configurationDirectory 'server.json'
+if ($Upgrade -and -not (Test-Path -LiteralPath $configurationFile -PathType Leaf)) {
+    throw "现有配置文件不存在，无法升级。请确认原部署的数据根目录 $dataRootPath"
+}
 
 function Protect-LocalPath([string]$Path, [bool]$IsDirectory) {
     if ($IsWindows) {
@@ -39,12 +52,19 @@ if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
 docker compose version | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Docker Compose v2 is required.' }
 
-New-Item -ItemType Directory -Force -Path $clientsDirectory, $databaseDirectory, $logsDirectory | Out-Null
-foreach ($dir in @($dataRootPath, $configurationDirectory, $clientsDirectory, $databaseDirectory, $logsDirectory)) {
-    Protect-LocalPath $dir $true
+$hasConfiguration = Test-Path -LiteralPath $configurationFile -PathType Leaf
+if ($Upgrade -and -not $hasConfiguration) {
+    throw "现有配置文件不存在，无法升级。请确认原部署的数据根目录 $dataRootPath"
 }
 
-if (-not (Test-Path -LiteralPath $configurationFile)) {
+if (-not $Upgrade) {
+    New-Item -ItemType Directory -Force -Path $clientsDirectory, $databaseDirectory, $logsDirectory | Out-Null
+    foreach ($dir in @($dataRootPath, $configurationDirectory, $clientsDirectory, $databaseDirectory, $logsDirectory)) {
+        Protect-LocalPath $dir $true
+    }
+}
+
+if (-not $hasConfiguration) {
     if ([string]::IsNullOrWhiteSpace($AgentServerHost)) {
         $AgentServerHost = Read-Host 'Agent 可访问的服务端 DNS 名称或 IP'
     }
@@ -65,10 +85,11 @@ if (-not (Test-Path -LiteralPath $configurationFile)) {
     Write-Host "Created $configurationFile"
 }
 else {
-    Protect-LocalPath $configurationFile $false
+    if (-not $Upgrade) { Protect-LocalPath $configurationFile $false }
     Write-Host "Using existing $configurationFile"
 }
 
+$previousVersion = $env:RELAYLINK_VERSION
 $previousDataRoot = $env:RELAYLINK_DOCKER_ROOT
 $previousUid = $env:RELAYLINK_UID
 $previousGid = $env:RELAYLINK_GID
@@ -79,21 +100,32 @@ try {
         if ([string]::IsNullOrWhiteSpace($env:RELAYLINK_GID)) { $env:RELAYLINK_GID = (& id -g).Trim() }
     }
     if (-not $NoBuild) {
-        docker compose --file $composeFile build
+        if ([string]::IsNullOrWhiteSpace($env:RELAYLINK_VERSION)) {
+            $env:RELAYLINK_VERSION = '0.0.0-dev'
+            if (Get-Command git -ErrorAction SilentlyContinue) {
+                try { $tag = & git -C $repositoryRoot describe --tags --exact-match HEAD 2>$null } catch { $tag = $null }
+                if ($LASTEXITCODE -eq 0 -and $tag -cmatch '^v(?<version>.+)$') {
+                    $candidate = $Matches.version
+                    if ($candidate -cmatch '\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z') { $env:RELAYLINK_VERSION = $candidate }
+                }
+            }
+        }
+        docker compose @composeArgs build
         if ($LASTEXITCODE -ne 0) { throw 'RelayLink Server image build failed.' }
     }
 
-    docker compose --file $composeFile run --rm --no-deps relaylink-server --config /etc/relaylink/server.json --check-config
+    docker compose @composeArgs run --rm --no-deps relaylink-server --config /etc/relaylink/server.json --check-config
     if ($LASTEXITCODE -ne 0) { throw 'RelayLink Server configuration validation failed.' }
 
-    docker compose --file $composeFile up --detach --no-build
+    docker compose @composeArgs up --detach --no-build
     if ($LASTEXITCODE -ne 0) { throw 'Docker Compose startup failed.' }
 
-    docker compose --file $composeFile ps
+    docker compose @composeArgs ps
     Write-Host 'RelayLink Server started. Dashboard default: http://127.0.0.1:18080/'
     Write-Warning 'The generated starter configuration disables tunnel TLS. Configure certificates before enabling Agent-to-Agent access or production traffic.'
 }
 finally {
+    $env:RELAYLINK_VERSION = $previousVersion
     $env:RELAYLINK_DOCKER_ROOT = $previousDataRoot
     $env:RELAYLINK_UID = $previousUid
     $env:RELAYLINK_GID = $previousGid

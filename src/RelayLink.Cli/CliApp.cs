@@ -1029,5 +1029,5 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
         OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
 
     private static string CliVersion =>
-        typeof(CliApp).Assembly.GetName().Version?.ToString() ?? "0.1.0";
+        RelayLink.Protocol.RelayLinkVersion.CurrentSemVer;
 }

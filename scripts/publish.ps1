@@ -8,6 +8,8 @@ param(
     [string]$Component,
     [ValidateSet('SelfContained', 'FrameworkDependent')]
     [string]$WindowsAgentMode = 'FrameworkDependent',
+    [ValidatePattern('\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z')]
+    [string]$Version = '0.0.0-dev',
     [string]$OutputRoot = (Join-Path $PSScriptRoot '..\artifacts\publish')
 )
 
@@ -34,7 +36,7 @@ function Publish-RelayLinkComponent {
     dotnet restore (Join-Path $repositoryRoot $Project) --runtime $Rid --configfile (Join-Path $repositoryRoot 'NuGet.Config')
     if ($LASTEXITCODE -ne 0) { throw "Restore failed: $Project ($Rid)" }
     $selfContained = $Component -ne 'Agent' -or $Rid -ne 'win-x64' -or $WindowsAgentMode -eq 'SelfContained'
-    dotnet publish (Join-Path $repositoryRoot $Project) --configuration Release --runtime $Rid --self-contained $selfContained --no-restore --output $output
+    dotnet publish (Join-Path $repositoryRoot $Project) --configuration Release --runtime $Rid --self-contained $selfContained --no-restore --output $output "-p:Version=$Version" "-p:InformationalVersion=$Version"
     if ($LASTEXITCODE -ne 0) { throw "Publish failed: $Project ($Rid)" }
 }
 

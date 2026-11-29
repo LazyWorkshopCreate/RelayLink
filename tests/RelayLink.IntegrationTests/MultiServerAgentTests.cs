@@ -40,7 +40,7 @@ public sealed class MultiServerAgentTests
             await WaitUntilAsync(() => runtime.Snapshot.Single().Status.OutboundMappings.Any(mapping => mapping.LocalAddress is not null), token);
             using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{config.DashboardPort}") };
             var status = await http.GetFromJsonAsync<JsonElement>("/api/v2/status", token);
-            Assert.Equal(OperatingSystem.IsWindows(), status.GetProperty("supportsRdpLaunch").GetBoolean());
+            Assert.False(status.TryGetProperty("supportsRdpLaunch", out _));
             var group = Assert.Single(status.GetProperty("servers").EnumerateArray());
             var mapping = Assert.Single(group.GetProperty("mappings").EnumerateArray());
             Assert.Equal("tcp", mapping.GetProperty("transportProtocol").GetString());
@@ -754,6 +754,7 @@ public sealed class MultiServerAgentTests
             await File.WriteAllTextAsync(configPath, JsonSerializer.Serialize(new
             {
                 schemaVersion = 1,
+                update = new { enabled = false },
                 tunnel = new { listenAddress = "127.0.0.1", port = TunnelPort, dataPort = DataPort,
                     tlsEnabled = true, certificatePemPath = certificatePath, privateKeyPemPath = keyPath,
                     handshakeTimeoutSeconds = 10, heartbeatIntervalSeconds = 2, heartbeatTimeoutSeconds = 8 },

@@ -64,3 +64,7 @@ sudo launchctl kickstart -k system/com.relaylink.agent
 安装后应确认管理页面显示客户端在线，本机状态页可打开；重启 macOS 后服务自动上线、身份和本机互访入口端口保持不变。Intel 与 Apple Silicon 均须在真实硬件或对应架构的 macOS 虚拟机验证 launchd 生命周期、文件权限、Gatekeeper、断网重连和 TCP 转发。其他平台上完成交叉发布只能证明产物可生成，不能替代上述实机验收。
 
 日常 CI 会在 GitHub 托管的 Intel 与 Apple Silicon macOS runner 上执行 [test-macos-agent.sh](../../scripts/test-macos-agent.sh)，原生验证发布架构、配置检查、launchd 生命周期、异常退出恢复、目录权限、本机状态页和身份复用。该脚本包含系统账号和 `/Library` 目录操作，只允许 GitHub-hosted runner 执行。托管 runner 无法在重启后延续同一作业，也不能模拟真实睡眠/唤醒或浏览器下载产生的 quarantine 属性，因此这些项目仍需自托管或实际设备验收。
+
+## 使用已校验的更新包
+
+从 Agent 本机页的「版本状态」下载对应 Intel 或 Apple Silicon 发行包。优先使用 Agent 已落盘的文件，减少浏览器下载引入的隔离属性。以管理员权限复制到 `/var/tmp` 的 root 独占暂存区，使用 `shasum -a 256 -c` 校验副本并预解包，再停服、备份、切换程序目录、检查配置并重新加载 launchd 作业。未确认实际 launchd 作业身份时，页面提供前台进程的处理方式。保留配置和状态目录。发行包当前没有 Developer ID 签名或 Apple 公证，升级后在本机确认 Agent 版本、launchd 作业和隧道连通状态。

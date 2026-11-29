@@ -1,5 +1,11 @@
 {
   "schemaVersion": 1,
+  "update": {
+    "enabled": true,
+    "repository": "LazyWorkshopCreate/RelayLink",
+    "channel": "auto",
+    "agentTargetPolicy": "matchServer"
+  },
   "tunnel": {
     "listenAddress": "0.0.0.0",
     "agentServerHost": "tunnel.example.com",

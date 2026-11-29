@@ -366,7 +366,7 @@ public sealed class AdminPlaneTests
         var server = new ServerConfiguration(1,
             new TunnelConfiguration("127.0.0.1", 7443, false, "", "", 10, 15, 45),
             new DashboardConfiguration("127.0.0.1", 18080, 5, new DashboardAdminConfiguration("admin", encoded, 60)),
-            "clients", new LimitsConfiguration(10, 5, 5, 5, 20, 120, 300), null);
+            "clients", new LimitsConfiguration(10, 5, 5, 5, 20, 120, 300), null) { Update = new UpdateConfiguration { Enabled = false } };
         return new ServerRuntime(new LoadedConfiguration(server, new Dictionary<string, ClientConfiguration>()), new SessionRegistry());
     }
 

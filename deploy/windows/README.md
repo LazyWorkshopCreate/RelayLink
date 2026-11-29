@@ -2,7 +2,7 @@
 
 ## 服务端
 
-在构建机运行 `scripts/publish.ps1 -RuntimeIdentifier win-x64 -Component Server`，将发布产物安装到受保护目录，例如 `C:\Program Files\RelayLink\Server`。将 `server.json`、`clients` 目录和 TLS 私钥置于只允许服务账号读取的 `C:\ProgramData\RelayLink`；JSON 路径可使用绝对 Windows 路径。
+在构建机运行 `scripts/publish.ps1 -RuntimeIdentifier win-x64 -Component Server`，将发布产物安装到受保护目录，例如 `C:\Program Files\RelayLink\Server`。在 `C:\ProgramData\RelayLink` 中为 `server.json`、`clients` 和 TLS 私钥配置专用目录。部署方预置的 TLS 私钥只授予实际服务账号读取权限，并阻止非特权的其他用户读取或修改。维护需要时可另外授权 `LocalSystem` 和 `BuiltinAdministrators`。JSON 路径可使用绝对 Windows 路径。
 
 在管理员 PowerShell 中运行：
 
@@ -10,7 +10,7 @@
 .\install-server-service.ps1 -ExecutablePath 'C:\Program Files\RelayLink\Server\RelayLink.Server.exe' -ConfigurationPath 'C:\ProgramData\RelayLink\server.json'
 ```
 
-脚本先执行静态配置检查，再创建以受限服务账号（默认 `NT AUTHORITY\LocalService`，可通过 `-ServiceAccount` 显式调整）自动启动及失败恢复（含非崩溃失败恢复 `failureflag 1`）的 Windows Service；注册或启动阶段失败时自动回滚删除新建服务。若同名服务已存在，脚本会停止并要求管理员显式处理，避免意外替换正在运行的服务。服务账号必须能读取 `server.json`、读写 `clients` 与 SQLite/日志目录，绑定配置中的控制、数据、业务、自动化和仪表盘端口，并读取控制 TLS 证书私钥。服务端写出客户端 JSON、服务端配置和 SQLite 时，只保留当前进程身份的访问权限，并去掉继承的 ACL。Agent 需能访问控制端口 `tunnel.port` 及独立数据端口 `tunnel.dataPort`；普通数据端口当前为明文，须依靠受信隔离链路或网络层加密保护。当前 Server 接受 v3、v4 和 v5 Agent，普通 TCP 可以先升级 Server；UDP 需要 v4，HTTP/HTTPS 需要 v5。见 [UDP 转发](../../docs/operations/udp-forwarding.md) 与 [HTTP 反向代理](../../docs/operations/http-reverse-proxy.md)。
+脚本先执行静态配置检查，再创建以受限服务账号（默认 `NT AUTHORITY\LocalService`，可通过 `-ServiceAccount` 显式调整）自动启动及失败恢复（含非崩溃失败恢复 `failureflag 1`）的 Windows Service；注册或启动阶段失败时自动回滚删除新建服务。若同名服务已存在，脚本会停止并要求管理员显式处理，避免意外替换正在运行的服务。服务账号必须能读取 `server.json`、读写 `clients` 与 SQLite/日志目录，绑定配置中的控制、数据、业务、自动化和仪表盘端口，并读取控制 TLS 证书私钥。服务端写出客户端 JSON、服务端配置和 SQLite 时使用受保护 DACL，授权实际服务账号、`LocalSystem` 和 `BuiltinAdministrators`。管理员组成员可以在维护窗口备份和排障。旧版服务账号独占的配置或数据，应在停服前确认维护账号可读并处理。Agent 需能访问控制端口 `tunnel.port` 及独立数据端口 `tunnel.dataPort`；普通数据端口当前为明文，须依靠受信隔离链路或网络层加密保护。当前 Server 接受 v3、v4 和 v5 Agent，普通 TCP 可以先升级 Server；UDP 需要 v4，HTTP/HTTPS 需要 v5。见 [UDP 转发](../../docs/operations/udp-forwarding.md) 与 [HTTP 反向代理](../../docs/operations/http-reverse-proxy.md)。
 
 服务端运行日志默认写入配置目录的 `logs/`，例如 `C:\ProgramData\RelayLink\logs`。`server-*.jsonl` 保留 14 天，`server-error-*.jsonl` 永久保留，均按天或 10 MiB 轮转。手动启动可用 `--log-directory <受保护目录>` 指定路径；服务账号必须具有写入权限。运行日志不依赖 Windows Event Log 事件源，SQLite 审计仍独立保存。
 
@@ -61,3 +61,9 @@ Set-ExecutionPolicy -Scope Process Bypass
 脚本默认使用 `C:\Program Files\RelayLink\Agent\RelayLink.Agent.exe` 和 `C:\ProgramData\RelayLink\Agent\agent.json`，注册前会执行配置检查。若安装失败留下了同名服务，先用 `sc.exe qc RelayLinkAgent` 核对目标，再显式传入 `-ReplaceExisting` 重建；该选项会停止并删除同名服务。非默认路径须分别传入 `-ExecutablePath` 与 `-ConfigurationPath`，并自行确保 `LocalService` 对程序和配置可读、对配置所在状态目录可写。
 
 Agent 默认在本机 `127.0.0.1:18081` 提供按服务端分组的状态页；新增和修改连接项都只能导入服务端下载的单服务端新格式 JSON。已注册项可在页面停用和重新启用：停用会断开该项连接并停止重连，保留配置、密钥和身份，Agent 重启后仍停用；重新启用后恢复连接。删除仍在本机页面操作。无需管理密码。写请求校验本机来源及页面会话的 CSRF 令牌。可在 `agent.json` 中调整 `dashboardPort`，设为 `0` 则关闭页面与 API。互访端口由 Agent 在 `outboundPortRangeStart`–`outboundPortRangeEnd`（默认 20000–59999）内自动选择，分别记录在配置目录的 `state/<profileId>/ports.json`，重启优先复用，冲突时轮换。服务账号须能写该目录并绑定相应本地端口；不应把状态页代理到公网。
+
+## 使用仪表盘辅助升级
+
+服务端与 Agent 的「版本状态」可下载并校验对应包。以管理员 PowerShell 把文件复制到受保护的暂存目录，再用 `Get-FileHash -Algorithm SHA256` 复核副本。新更新目录向当前服务账号、SYSTEM 和 Administrators 授权。已有目录须先通过权限校验。命令在 `ProgramData` 创建仅管理员和 SYSTEM 可访问的暂存区，校验包和解压入口后切换程序目录，保留备份用于回退。自定义 Agent 服务名使用 ZIP 流程。
+
+Inno Setup 部署使用暂存后的安装器执行 `/MODE=update`。静默操作使用详情中的静默命令，结果见 `ProgramData\RelayLink\Agent\installer-logs`。压缩包部署确认实际 SCM 服务名后停服，备份配置、程序和 Server 完整 SQLite 数据，替换程序后执行 Agent 配置转换和运行程序的 `--check-config`，随后启服验证版本与连接。Windows 安装包当前没有 Authenticode 签名，维护窗口内应核对发行页的 `SHA256SUMS`。

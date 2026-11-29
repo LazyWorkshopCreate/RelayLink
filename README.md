@@ -20,7 +20,7 @@ Server 兼容 v3 Agent 的 TCP 连接，可先升级服务端；UDP 需要相关
 - 服务端管理页面支持匿名只读查看状态、通道和流量历史；管理员登录后可管理客户端、通道、访问映射、普通通道来源 IP 安全组、审计日志以及可选 AI 自动化配对/变更审批。
 - 可选 AI 自动化管理面（默认关闭，仅回环 HTTPS）与 `relaylink` CLI / Skill 通过授权互访接入；另提供面向数据面入口的六语言 SDK（C#/.NET、Python、TypeScript、Go、Java、Rust，见 [SDK 说明](sdk/README.md)）。
 - Agent 提供本机状态页，展示通道和可用的访问方地址，并通过导入服务端 JSON 新增或修改连接项；连接项可停用、重新启用或删除。Windows 使用 Windows Service，Linux 使用 systemd，macOS 使用 launchd 托管。
-- Agent 本机页可打开 HTTP/HTTPS 互访 URL。普通 TCP 互访入口提供系统 SSH 链接和可复制的 SSH 命令，Windows 用户也可下载远程桌面连接文件。参见[从 Agent 本机页连接互访入口](docs/operations/installation-and-usage.md#71-从-agent-本机页连接互访入口)。
+- Agent 本机页可打开并复制已就绪的 HTTP/HTTPS 互访 URL，并为普通 TCP 与单播 UDP 互访入口显示和复制本机访问地址。参见[从 Agent 本机页连接互访入口](docs/operations/installation-and-usage.md#71-从-agent-本机页连接互访入口)。
 
 ## 组成与边界
 

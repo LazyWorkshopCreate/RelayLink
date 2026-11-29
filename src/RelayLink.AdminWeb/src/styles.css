@@ -1,3 +1,64 @@
+.update-banner {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px max(20px, calc((100vw - 1440px) / 2));
+    border-bottom: 1px solid #c7d8fb;
+    background: #edf4ff;
+    color: #234481;
+}
+.update-banner strong {
+    margin-right: 12px;
+}
+.update-banner progress {
+    accent-color: #315fe4;
+}
+.update-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 9px;
+}
+.update-banner a,
+.update-actions a {
+    color: #214eb9;
+    font-weight: 600;
+}
+.update-details pre,
+.update-dialog pre {
+    max-height: 22rem;
+    overflow: auto;
+    background: #f2f5fa;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 12px;
+}
+
+.update-details,
+.update-assets {
+    display: grid;
+    gap: 10px;
+    overflow-wrap: anywhere;
+}
+.update-details p,
+.update-details h3,
+.update-assets {
+    margin: 0;
+}
+.update-assets {
+    list-style: none;
+    padding: 0;
+}
+.update-assets li {
+    display: grid;
+    gap: 5px;
+    padding: 12px;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+}
 :root {
     font-family: 'DM Sans', 'Noto Sans SC', system-ui, sans-serif;
     color: #1c2840;

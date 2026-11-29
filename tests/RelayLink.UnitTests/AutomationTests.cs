@@ -310,6 +310,7 @@ public sealed class AutomationTests
         File.WriteAllText(path, $$"""
             {
               "schemaVersion": 1,
+              "update": { "enabled": false },
               "tunnel": {
                 "listenAddress": "0.0.0.0", "port": 7443, "dataPort": 7444, "tlsEnabled": false,
                 "certificatePemPath": "", "privateKeyPemPath": "",
@@ -683,6 +684,7 @@ public sealed class Wave3AutomationRegressionTests
         await File.WriteAllTextAsync(serverPath, JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
+            update = new { enabled = false },
             tunnel = new
             {
                 listenAddress = "127.0.0.1",

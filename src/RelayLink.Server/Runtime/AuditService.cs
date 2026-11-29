@@ -22,6 +22,8 @@ public sealed record AuditEvent(string EventType, string Outcome)
     // 自动化管理面：授权标识与设备公钥指纹，均为非秘密元数据。
     public Guid? AutomationGrantId { get; init; }
     public string? DeviceKeyThumbprint { get; init; }
+    public string? TargetVersion { get; init; }
+    public string? AssetName { get; init; }
 }
 
 public sealed record AuditEventRow(Guid EventId, DateTimeOffset OccurredAtUtc, string EventType, string Outcome,
@@ -31,6 +33,8 @@ public sealed record AuditEventRow(Guid EventId, DateTimeOffset OccurredAtUtc, s
 {
     public Guid? AutomationGrantId { get; init; }
     public string? DeviceKeyThumbprint { get; init; }
+    public string? TargetVersion { get; init; }
+    public string? AssetName { get; init; }
 }
 
 public sealed record AuditPage(long Total, IReadOnlyList<AuditEventRow> Events);
@@ -74,9 +78,11 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                 CREATE INDEX IF NOT EXISTS ix_audit_event_client_time ON audit_event (client_id, occurred_at_utc DESC);
                 """;
             await schema.ExecuteNonQueryAsync(cancellationToken);
-            // 自动化管理面新增两列。既有部署的审计库就地增量迁移，无需重建。
+            // 既有部署的审计库就地增量迁移，无需重建。
             await AddColumnIfMissingAsync(connection, "automation_grant_id", cancellationToken);
             await AddColumnIfMissingAsync(connection, "device_key_thumbprint", cancellationToken);
+            await AddColumnIfMissingAsync(connection, "target_version", cancellationToken);
+            await AddColumnIfMissingAsync(connection, "asset_name", cancellationToken);
             // A previous process can die after the opening event was committed. Close only
             // unmatched openings, once, and retain their original correlation ID.
             await using var recover = connection.CreateCommand();
@@ -160,10 +166,10 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                     INSERT INTO audit_event (event_id, occurred_at_utc, event_type, outcome, reason_code,
                         connection_id, session_id, client_id, channel_id, mapping_id, caller_client_id,
                         target_client_id, actor, remote_ip, duration_ms, bytes_to_target, bytes_to_caller,
-                        server_instance_id, automation_grant_id, device_key_thumbprint)
+                        server_instance_id, automation_grant_id, device_key_thumbprint, target_version, asset_name)
                     VALUES ($id, $at, $type, $outcome, $reason, $connection, $session, $client,
                         $channel, $mapping, $caller, $target, $actor, $remote, $duration,
-                        $toTarget, $toCaller, $instance, $grant, $thumb)
+                        $toTarget, $toCaller, $instance, $grant, $thumb, $version, $asset)
                     ON CONFLICT(event_id) DO NOTHING
                     """;
                 command.Parameters.AddWithValue("$id", Guid.NewGuid().ToString());
@@ -186,6 +192,8 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                 command.Parameters.AddWithValue("$instance", runtime.InstanceId.ToString());
                 command.Parameters.AddWithValue("$grant", Db(value.AutomationGrantId?.ToString()));
                 command.Parameters.AddWithValue("$thumb", Db(value.DeviceKeyThumbprint));
+                command.Parameters.AddWithValue("$version", Db(value.TargetVersion));
+                command.Parameters.AddWithValue("$asset", Db(value.AssetName));
                 await command.ExecuteNonQueryAsync(cancellationToken);
                 var today = DateOnly.FromDateTime(DateTime.UtcNow);
                 if (today != lastTrimDate)
@@ -267,7 +275,7 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
             SELECT event_id, occurred_at_utc, event_type, outcome, reason_code, connection_id,
                    session_id, client_id, channel_id, mapping_id, caller_client_id, target_client_id,
                    actor, remote_ip, duration_ms, bytes_to_target, bytes_to_caller, server_instance_id,
-                   automation_grant_id, device_key_thumbprint
+                   automation_grant_id, device_key_thumbprint, target_version, asset_name
             FROM audit_event WHERE {predicate}
             ORDER BY occurred_at_utc DESC, event_id DESC LIMIT $limit OFFSET $offset
             """;
@@ -284,7 +292,9 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                 reader.GetInt64(15), reader.GetInt64(16), Guid.Parse(reader.GetString(17)))
             {
                 AutomationGrantId = OptionalGuid(reader, 18),
-                DeviceKeyThumbprint = OptionalString(reader, 19)
+                DeviceKeyThumbprint = OptionalString(reader, 19),
+                TargetVersion = OptionalString(reader, 20),
+                AssetName = OptionalString(reader, 21)
             });
         return new AuditPage(total, items);
     }

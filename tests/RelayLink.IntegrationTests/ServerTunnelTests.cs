@@ -31,6 +31,45 @@ public sealed class ServerTunnelTests
         Assert.Throws<SocketException>(() => thief.Start());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisabledUpdateServicePreservesV5HandshakeAndReportsLegacyIdentity(bool offersUpdates)
+    {
+        using var fixture = new TunnelFixture();
+        await fixture.StartAsync();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var token = deadline.Token;
+        using var control = new TcpClient();
+        await control.ConnectAsync(IPAddress.Loopback, fixture.TunnelPort, token);
+        var writer = new FrameWriter(control.GetStream());
+        var reader = new FrameReader(control.GetStream());
+        var version = offersUpdates ? "1.0.0" : "1.0.0.0";
+        var message = new RegisterMessage("test-agent", fixture.Secret, version, new string('A', 64))
+        {
+            UpdateCapability = offersUpdates,
+            Platform = offersUpdates ? new("linux-x64", "self-contained", "standalone", true) : null
+        };
+        await writer.WriteAsync(new(FrameType.Register, JsonProtocolSerializer.Serialize(message)), token);
+        var frame = await reader.ReadAsync(ProtocolConstants.MaxControlPayloadLength, token);
+        Assert.Equal(FrameType.RegisterAccepted, frame?.Type);
+        var accepted = JsonProtocolSerializer.Deserialize<RegisterAcceptedMessage>(frame!.Payload.Span);
+        Assert.False(accepted.UpdateCapability);
+        Assert.Equal("disabled", accepted.UpdateServiceState);
+        Assert.NotNull(RelayLinkSemVer.Parse(accepted.ServerVersion));
+        await writer.WriteAsync(new(FrameType.ConfigAck, JsonProtocolSerializer.Serialize(
+            new ConfigAckMessage(accepted.SessionId, accepted.ConfigVersion))), token);
+        Assert.Equal(FrameType.Ready, (await reader.ReadAsync(ProtocolConstants.MaxControlPayloadLength, token))?.Type);
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{fixture.DashboardPort}") };
+        var snapshot = await http.GetFromJsonAsync<JsonElement>("/api/v1/dashboard/snapshot", token);
+        var client = Assert.Single(snapshot.GetProperty("clients").EnumerateArray());
+        Assert.Equal(version, client.GetProperty("agentVersion").GetString());
+        Assert.Equal(!offersUpdates, client.GetProperty("legacyUnversioned").GetBoolean());
+        Assert.False(client.GetProperty("agentUpdateAvailable").GetBoolean());
+        Assert.Equal(accepted.ServerVersion, snapshot.GetProperty("update").GetProperty("currentVersion").GetString());
+        Assert.Equal("disabled", snapshot.GetProperty("update").GetProperty("checkState").GetString());
+    }
+
 #if LEGACY_AGENT_TESTS
     [Theory]
     [InlineData(false)]
@@ -1183,6 +1222,7 @@ public sealed class ServerTunnelTests
             await File.WriteAllTextAsync(configPath, JsonSerializer.Serialize(new
             {
                 schemaVersion = 1,
+                update = new { enabled = false },
                 tunnel = new { listenAddress = "127.0.0.1", port = TunnelPort, dataPort = DataPort, tlsEnabled = false, certificatePemPath = "", privateKeyPemPath = "", handshakeTimeoutSeconds = 10, heartbeatIntervalSeconds = 15, heartbeatTimeoutSeconds = 45 },
                 dashboard = new { listenAddress = dashboardListenAddress, port = DashboardPort, refreshSeconds = 5, admin = new { username = "admin", passwordHash = PasswordHash(), sessionLifetimeMinutes = 60 } },
                 securityGroups = restrictSource ? new[] { new { id = "local", name = "Local", entries = new[] { "192.0.2.1" } } } : [],

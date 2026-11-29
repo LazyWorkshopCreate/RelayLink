@@ -707,5 +707,43 @@
         ]
       }
     ]
+  },
+  "v0.1.0-rc.17": {
+    "title": "RelayLink v0.1.0-rc.17",
+    "intro": "This release introduces assisted update notifications, SHA-256 verified caching, rate-limited Agent package distribution, and external upgrade commands across Server and Agent, unifies Semantic Versioning (SemVer 2.0.0) injection and reporting, and streamlines the local Agent dashboard by removing the raw TCP connection-action menu.",
+    "sections": [
+      {
+        "title": "Changes",
+        "items": [
+          "Added assisted update checking, verified caching, and controlled transfer: Server checks GitHub releases (defaulting to `LazyWorkshopCreate/RelayLink`) and `SHA256SUMS`, caches verified packages with single-flight deduplication and generation-based eviction in protected storage, pushes aligned update status over control connections (`channel=auto`, `agentTargetPolicy=matchServer`), and serves Agents over the data port under 30-second atomic leases and shared FIFO token-bucket rate limiting with streaming SHA-256 verification on the Agent. Both AdminWeb and AgentWeb now expose version status dialogs, platform-specific external upgrade commands with rollback guards, and non-dismissible top update banners without in-process self-updaters.",
+          "Unified compile-time SemVer 2.0.0 injection and runtime reporting across `Directory.Build.props`, publish scripts, installers, Docker images, and release workflows (defaulting unversioned local builds to `0.0.0-dev`). `Register` handshakes, Automation `/version`, and `RelayLink.Cli` report SemVer versions, while Server safely identifies unversioned legacy `rc.1`–`rc.16` Agents as requiring manual upgrades.",
+          "Removed the raw TCP \"connection methods\" quick-action menu (`ssh://`, SSH command copy, raw HTTP/HTTPS links, `.rdp` download) and the backend `supportsRdpLaunch` status field from `/api/v2/status`. Raw TCP and unicast UDP entries continue to display and copy local `127.0.0.1:<port>` addresses, while ready HTTP/HTTPS reverse proxy entries retain full clickable and copyable URLs."
+        ]
+      },
+      {
+        "title": "Upgrade and compatibility",
+        "items": [
+          "Upgrade Server before updating Agents. Update messages extend the existing protocol without breaking wire compatibility for `rc.1`–`rc.16` Agents; legacy Agents continue forwarding traffic while AdminWeb flags them for upgrade. Configuration preflight (`--check-config`) validates permissions without creating cache or download directories.",
+          "Server update checks default to `LazyWorkshopCreate/RelayLink` and can be customized or disabled offline via `server.json` (`update.enabled: false`). Plaintext Agent downloads require explicit `CONNECT_WITHOUT_TLS` confirmation and `trustedRepository` validation. Windows installers and macOS archives remain unsigned and unnotarized; verify `SHA256SUMS` against the release page before applying external upgrade commands."
+        ]
+      },
+      {
+        "title": "Verification scope",
+        "items": [
+          "Source commit `ee3da99` passed all four jobs in `CI (self-hosted)` run `46213937183`: `Verify website` (86 static pages and 6 website tests), `Verify (Windows)` (AdminWeb 19/19, AgentWeb 9/9, TypeScript SDK 3/3, 396/396 unit tests, 126/126 Peer TLS integration tests), `Verify (Linux)` (AdminWeb 19/19, AgentWeb 9/9, TypeScript SDK 3/3, Python SDK 3/3, 396/396 unit tests, 125/126 integration tests with 1 native QUIC loopback skip), and `Verify macOS Agent (arm64)` (396/396 unit tests, 125/126 native Peer TLS integration tests with 1 loopback skip, and AgentWeb build).",
+          "New unit and multi-process integration tests verified SemVer comparison, mock GitHub API conditional requests/backoff/prerelease probing, single-flight caching and eviction, rate-limited 7444 transfer alongside live relays, cross-platform storage ACLs and TOCTOU-safe rollback scripts, and `A131` install-tree immutability; packaged release binaries are verified by the `Release` workflow triggered on this tag.",
+          "Live host upgrades via Windows Inno Setup/Service, Linux `systemd`, and macOS `launchd`/APFS, as well as WAN NAT traversal scenarios, remain outside automated CI coverage and require platform-native acceptance checks."
+        ]
+      },
+      {
+        "title": "Release assets",
+        "items": [
+          "Self-contained Server archives for Linux x64 and Windows x64.",
+          "Self-contained Agent archives for Linux x64, Intel macOS, and Apple Silicon macOS.",
+          "Windows x64 Agent program archives and unsigned installers for both self-contained and framework-dependent builds.",
+          "`SHA256SUMS` lists the SHA-256 digests for all nine downloads."
+        ]
+      }
+    ]
   }
 }

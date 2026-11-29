@@ -123,7 +123,7 @@ public sealed class AuditServiceTests
             new TunnelConfiguration("127.0.0.1", 7443, false, "", "", 10, 15, 45),
             new DashboardConfiguration("127.0.0.1", 18080, 5, new DashboardAdminConfiguration("admin", "unused", 60)),
             "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null)
-        { Audit = new AuditConfiguration(path) };
+        { Update = new UpdateConfiguration { Enabled = false }, Audit = new AuditConfiguration(path) };
         var runtime = new ServerRuntime(new LoadedConfiguration(server, new Dictionary<string, ClientConfiguration>()), new SessionRegistry());
         return new AuditService(runtime, NullLogger<AuditService>.Instance);
     }

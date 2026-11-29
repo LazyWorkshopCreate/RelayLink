@@ -19,7 +19,8 @@ public sealed class TunnelAcceptorService(
     PeerRelayRegistry peerRelays,
     MetricsRegistry metrics,
     AuditService audit,
-    ILogger<TunnelAcceptorService> logger) : BackgroundService
+    ILogger<TunnelAcceptorService> logger,
+    UpdateCheckService updates) : BackgroundService
 {
     private readonly SemaphoreSlim unauthenticatedLimit = new(runtime.Configuration.Server.Limits.MaxUnauthenticatedConnections);
     private TcpListener? listener;
@@ -153,7 +154,15 @@ public sealed class TunnelAcceptorService(
                         ["clientId"] = session.ClientId,
                         ["sessionId"] = session.SessionId
                     });
-                    session.AgentVersion = register.AgentVersion;
+                    session.LegacyUnversioned = (writer.ProtocolVersion != 5 || !register.UpdateCapability) && register.AgentVersion == "1.0.0.0";
+                    session.AgentVersion = session.LegacyUnversioned ? "1.0.0.0" : RelayLinkSemVer.Parse(register.AgentVersion)?.Version;
+                    var platform = register.Platform;
+                    if (writer.ProtocolVersion == 5 && platform is { RuntimeId.Length: <= 32, DeploymentMode.Length: <= 32, InstallKind.Length: <= 32 } &&
+                        platform.RuntimeId.All(character => char.IsAsciiLetterOrDigit(character) || character == '-') &&
+                        platform.DeploymentMode.All(character => char.IsAsciiLetterOrDigit(character) || character == '-') &&
+                        platform.InstallKind.All(character => char.IsAsciiLetterOrDigit(character) || character == '-'))
+                        session.AgentPlatform = platform;
+                    session.UpdateCapability = writer.ProtocolVersion == 5 && register.UpdateCapability && updates.Enabled;
                     session.ProtocolVersion = writer.ProtocolVersion;
                     session.MappingEncryptionStatus = session.ProtocolVersion >= 5 && register.MappingEncryptionStatus;
                     session.RelayControlReady = session.ProtocolVersion == 5 && stream is SslStream { IsAuthenticated: true, IsEncrypted: true } && register.RelayControlReady;
@@ -170,7 +179,10 @@ public sealed class TunnelAcceptorService(
                     {
                         HalfCloseDrainTimeoutSeconds = runtime.Configuration.Server.Limits.HalfCloseDrainTimeoutSeconds,
                         TcpIdleTimeoutSeconds = runtime.Configuration.Server.Limits.TcpIdleTimeoutSeconds,
-                        RelayControlReady = session.RelayControlReady
+                        RelayControlReady = session.RelayControlReady,
+                        UpdateCapability = session.UpdateCapability,
+                        ServerVersion = RelayLinkVersion.CurrentSemVer,
+                        UpdateServiceState = updates.Enabled ? "enabled" : "disabled"
                     }, session.ProtocolVersion)), serverStoppingToken);
                     var acknowledgement = await reader.ReadAsync(ProtocolConstants.MaxControlPayloadLength, handshakeTimeout.Token);
                     if (acknowledgement?.Type != FrameType.ConfigAck)
@@ -214,6 +226,7 @@ public sealed class TunnelAcceptorService(
                         await session.SendConfigurationUpdateAsync(postSnapshot, postVersion, serverStoppingToken);
                     }
                     logger.LogInformation("Client {ClientId} session {SessionId} is online.", session.ClientId, session.SessionId);
+                    updates.Push(session);
                     await RunControlSessionAsync(reader, writer, session, serverStoppingToken);
                 }
                 finally
@@ -343,6 +356,17 @@ public sealed class TunnelAcceptorService(
                             item.PolicyHash == HttpProxyPolicy.Hash(ConfigurationSnapshotFactory.ToHttpSnapshot(channel)))))
                     throw new ProtocolException("Invalid HTTP status.");
                 session.SetHttpStates(http.Channels);
+                continue;
+            }
+            if (frame.Type is FrameType.UpdateCheckRequest or FrameType.UpdateDownloadRequest or FrameType.UpdateDownloadCancel)
+            {
+                if (!session.UpdateCapability) throw new ProtocolException("Updates were not negotiated.");
+                if (frame.Type == FrameType.UpdateCheckRequest)
+                    updates.CheckForAgent(session, JsonProtocolSerializer.Deserialize<UpdateCheckRequestMessage>(frame.Payload.Span));
+                else if (frame.Type == FrameType.UpdateDownloadCancel)
+                    updates.CancelForAgent(session, JsonProtocolSerializer.Deserialize<UpdateDownloadCancelMessage>(frame.Payload.Span));
+                else
+                    updates.DownloadForAgent(session, JsonProtocolSerializer.Deserialize<UpdateDownloadRequestMessage>(frame.Payload.Span));
                 continue;
             }
             if (frame.Type == FrameType.HttpIngressReady)

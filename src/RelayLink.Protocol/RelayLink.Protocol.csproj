@@ -3,4 +3,7 @@
     <AssemblyName>RelayLink.Protocol</AssemblyName>
     <RootNamespace>RelayLink.Protocol</RootNamespace>
   </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="RelayLink.UnitTests" />
+  </ItemGroup>
 </Project>

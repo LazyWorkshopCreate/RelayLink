@@ -28,11 +28,16 @@ public sealed class FrameWriter(Stream stream, TimeSpan? blockedWriteTimeout = n
         operationToken.ThrowIfCancellationRequested();
     }
 
+    // Cancel queued work before writing, but keep the caller responsible for any frame already in flight.
+    public ValueTask WriteControlDrainedAsync(Frame frame, CancellationToken operationToken, CancellationToken connectionToken) =>
+        WriteFrameAsync(frame, operationToken, connectionToken);
+
     private static async Task ObserveCompletionAsync(Task write) =>
         await write.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
     private async ValueTask WriteFrameAsync(Frame frame, CancellationToken queueCancellation, CancellationToken connectionCancellation)
     {
+        FrameConstraints.ValidateVersion(frame.Type, ProtocolVersion);
         FrameConstraints.ValidateForWrite(frame);
         if (Volatile.Read(ref faultReason) is { } priorFault)
             throw new FrameWriteException("A control frame writer is faulted.", priorFault);

@@ -337,7 +337,7 @@ public sealed class PeerRelayReliabilityTests
             directory.Path,
             new LimitsConfiguration(maxConnections, maxPending ?? maxConnections, maxConnections, maxConnections, openTimeoutSeconds, 30, 30),
             null)
-        { Audit = new AuditConfiguration(Path.Combine(directory.Path, "audit.db"), 90) };
+        { Update = new UpdateConfiguration { Enabled = false }, Audit = new AuditConfiguration(Path.Combine(directory.Path, "audit.db"), 90) };
         return new ServerRuntime(new LoadedConfiguration(server, new Dictionary<string, ClientConfiguration>(StringComparer.Ordinal)
         {
             ["caller"] = caller,

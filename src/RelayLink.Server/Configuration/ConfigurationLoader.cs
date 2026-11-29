@@ -16,7 +16,7 @@ public sealed class ConfigurationLoader
         UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow
     };
 
-    public LoadedConfiguration Load(string serverConfigurationPath)
+    public LoadedConfiguration Load(string serverConfigurationPath, bool checkOnly = false)
     {
         if (string.IsNullOrWhiteSpace(serverConfigurationPath))
         {
@@ -47,6 +47,7 @@ public sealed class ConfigurationLoader
             ? TrafficHistoryService.DatabasePath(server.History.FilePath)
             : Path.Combine(configurationDirectory, "audit.db"));
         server = server with { Audit = new AuditConfiguration(Path.GetFullPath(auditPath, configurationDirectory), server.Audit?.RetentionDays ?? 90) };
+        server = server with { Update = (server.Update ?? new UpdateConfiguration()).Resolve(Path.GetDirectoryName(server.Audit.FilePath)!, checkOnly) };
         if (server.Automation is { } automation)
         {
             server = server with
@@ -61,6 +62,11 @@ public sealed class ConfigurationLoader
         ValidateServer(server, serverPath);
 
         var clientsDirectory = Path.GetFullPath(server.ClientsDirectory, configurationDirectory);
+        if (server.Update!.CacheDirectory is { } updateDirectory &&
+            (UpdateFilePermissions.Contains(updateDirectory, clientsDirectory) || UpdateFilePermissions.Contains(clientsDirectory, updateDirectory) ||
+            UpdateFilePermissions.Contains(updateDirectory, serverPath) || UpdateFilePermissions.Contains(updateDirectory, server.Audit!.FilePath) ||
+            server.History is { } configuredHistory && UpdateFilePermissions.Contains(updateDirectory, configuredHistory.FilePath)))
+            throw new ConfigurationException("Update cache must be separate from server configuration and databases.");
         if (!Directory.Exists(clientsDirectory))
         {
             throw new ConfigurationException($"Clients directory does not exist: {clientsDirectory}");

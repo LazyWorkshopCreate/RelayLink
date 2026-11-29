@@ -7,6 +7,7 @@ namespace RelayLink.Agent;
 
 public sealed record AgentProcessConfiguration
 {
+    public AgentUpdateConfiguration? Update { get; init; }
     public int DashboardPort { get; init; } = 18081;
     public int OutboundPortRangeStart { get; init; } = 20000;
     public int OutboundPortRangeEnd { get; init; } = 59999;
@@ -40,12 +41,14 @@ public static class AgentProcessConfigurationLoader
         UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
     };
 
-    public static AgentProcessConfiguration Load(string path)
+    public static AgentProcessConfiguration Load(string path, bool checkOnly = false)
     {
         try
         {
             using var document = JsonDocument.Parse(File.ReadAllText(path));
-            return Parse(document.RootElement);
+            var configuration = Parse(document.RootElement);
+            _ = (configuration.Update ?? new AgentUpdateConfiguration()).ResolveDirectory(path, checkOnly);
+            return configuration;
         }
         catch (JsonException) { throw new AgentConfigurationException("Invalid Agent JSON configuration."); }
         catch (IOException) { throw new AgentConfigurationException("Unable to read Agent configuration."); }
@@ -89,6 +92,8 @@ public static class AgentProcessConfigurationLoader
             configuration.OutboundPortRangeStart is < 1024 or > 65535 ||
             configuration.OutboundPortRangeEnd < configuration.OutboundPortRangeStart ||
             configuration.OutboundPortRangeEnd > 65535 ||
+            configuration.Update is { } update && (update.MaxRetainedReleases is < 1 or > 5 ||
+                !RelayLink.Protocol.UpdateAssets.IsRepository(update.TrustedRepository)) ||
             configuration.MaxConnections is < 1 or > 100000 || configuration.Servers is null)
             throw new AgentConfigurationException("Agent process settings contain invalid values.");
 

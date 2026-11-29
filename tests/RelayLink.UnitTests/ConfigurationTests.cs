@@ -431,7 +431,7 @@ public sealed class ConfigurationTests
         using var directory = new TemporaryDirectory();
         Directory.CreateDirectory(directory.Path);
         var path = Path.Combine(directory.Path, "server.json");
-        File.WriteAllText(path, """{"schemaVersion":1,"tunnel":{"listenAddress":"127.0.0.1","port":7443,"tlsEnabled":true,"certificatePemPath":"missing-cert.pem","privateKeyPemPath":"missing-key.pem","handshakeTimeoutSeconds":10,"heartbeatIntervalSeconds":15,"heartbeatTimeoutSeconds":45},"dashboard":{"listenAddress":"127.0.0.1","port":18080,"refreshSeconds":5,"admin":{"username":"admin","passwordHash":"PBKDF2-SHA256$100000$AA==$AA==","sessionLifetimeMinutes":60}},"clientsDirectory":"clients","limits":{"maxConnections":10,"maxPendingConnections":5,"maxUnauthenticatedConnections":5,"maxChannelsPerClient":5,"openTimeoutSeconds":20,"blockedWriteTimeoutSeconds":120,"halfCloseDrainTimeoutSeconds":300}}""");
+        File.WriteAllText(path, """{"schemaVersion":1,"update":{"enabled":false},"tunnel":{"listenAddress":"127.0.0.1","port":7443,"tlsEnabled":true,"certificatePemPath":"missing-cert.pem","privateKeyPemPath":"missing-key.pem","handshakeTimeoutSeconds":10,"heartbeatIntervalSeconds":15,"heartbeatTimeoutSeconds":45},"dashboard":{"listenAddress":"127.0.0.1","port":18080,"refreshSeconds":5,"admin":{"username":"admin","passwordHash":"PBKDF2-SHA256$100000$AA==$AA==","sessionLifetimeMinutes":60}},"clientsDirectory":"clients","limits":{"maxConnections":10,"maxPendingConnections":5,"maxUnauthenticatedConnections":5,"maxChannelsPerClient":5,"openTimeoutSeconds":20,"blockedWriteTimeoutSeconds":120,"halfCloseDrainTimeoutSeconds":300}}""");
 
         var exception = Assert.Throws<ConfigurationException>(() => new ConfigurationLoader().Load(path));
 
@@ -776,6 +776,7 @@ public sealed class ConfigurationTests
         File.WriteAllText(path, JsonSerializer.Serialize(new
         {
             schemaVersion = 1,
+            update = new { enabled = false },
             tunnel = new { listenAddress = "127.0.0.1", port = 7443, dataPort = 7444, tlsEnabled = false, certificatePemPath = "", privateKeyPemPath = "", handshakeTimeoutSeconds = 10, heartbeatIntervalSeconds = 15, heartbeatTimeoutSeconds = 45 },
             dashboard = new { listenAddress = "127.0.0.1", port = 18080, refreshSeconds = 5, admin = new { username = "admin", passwordHash = "PBKDF2-SHA256$100000$AA==$AA==", sessionLifetimeMinutes = 60 } },
             clientsDirectory,
@@ -788,7 +789,7 @@ public sealed class ConfigurationTests
         new ServerConfiguration(1,
             new TunnelConfiguration("127.0.0.1", 7443, true, "", "", 10, 15, 45),
             new DashboardConfiguration("127.0.0.1", 18080, 5, new DashboardAdminConfiguration("admin", "unused", 60)),
-            "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null),
+            "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null) { Update = new UpdateConfiguration { Enabled = false } },
         clients.ToDictionary(client => client.ClientId));
 
     private sealed class TemporaryDirectory : IDisposable

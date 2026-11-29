@@ -3,14 +3,19 @@
 | 文档 | ID | 状态 | 用途 |
 |---|---|---|---|
 | [公开仓库同步](development/public-repository-sync.md) | DEV-007 | Active | 版本来源、脱敏和公开适配 |
-| [移除 Agent 本机页的「连接方式」菜单](requirements/2026-11-28-remove-agent-connection-menu.md) | REQ-001Q | Draft | 普通 TCP 互访入口的菜单移除范围、原始截图和验收条件 |
+| [版本更新提示与分发机制调研](research/update-notification-and-distribution.md) | RES-001 | Draft | 版本注入缺口、默认公开源 `LazyWorkshopCreate/RelayLink`、GitHub API 规范与分发选型 |
+| [版本更新提示与受控下载需求](requirements/2026-11-28-update-notification-and-distribution.md) | REQ-001R | Draft | 服务端 GitHub 检查下载、Agent 经服务端检查下载、外部升级命令、顶部不可关闭 Banner 与 A123–A134 |
+| [版本更新提示与受控下载设计](design/update-notification-and-distribution.md) | DES-012 | Draft | SemVer 注入、保持 v5 增量协议、Single-Flight 校验缓存、7444 原子租约限速传输、本机 API 与 Banner 交互 |
+| [辅助下载与外部命令更新决策](adr/0044-assisted-update-without-self-updater.md) | ADR-0044 | Proposed | 不内置进程自更新、复用控制/数据端口分发、matchServer 默认对齐、管理员暂存防竞态与不可关闭顶部 Banner |
+| [版本更新切片实现计划](development/update-notification-implementation-plan.md) | DEV-006 | Active | 切片 1–6 交付范围、测试隔离门槛与多代理评审闭环规范 |
+| [移除 Agent 本机页的「连接方式」菜单](requirements/2026-11-28-remove-agent-connection-menu.md) | REQ-001Q | Accepted | 普通 TCP 互访入口的菜单移除范围、原始截图和验收条件 |
 | [Agent 本机页的系统工具入口](adr/0042-agent-native-tool-links.md) | ADR-0042 | Accepted | 使用浏览器链接、系统 SSH 和 RDP 连接文件 |
 | [AI 自动化与服务端管理 SDK 需求](requirements/2026-11-05-ai-automation-and-sdk.md) | REQ-001P | Draft | 供 AI agent 的 skill/CLI/API 经加密互访通道管理服务端并强制控制台授权，供第三方应用的六语言 SDK，A108–A119 |
 | [AI 自动化与第三方 SDK 设计](design/ai-automation-and-sdk.md) | DES-010 | Draft | 自动化监听与配对、设备绑定令牌、scope 与风险分级、变更申请、CLI/skill 合约、SDK 分层与语言基线 |
 | [AI 自动化经加密互访通道](adr/0035-ai-automation-over-peer-channel.md) | ADR-0035 | Proposed | 不新增公网管理入口；一次性配对 + 管理页面批准 + 短时设备绑定令牌 |
 | [AI 自动化与 SDK 验证](testing/ai-automation-verification.md) | TST-014 | Active | 自动化管理面、CLI、skill 与六语言 SDK 验证记录；明确列出未验证项 |
 | [第三方 SDK 面向入口](adr/0036-third-party-sdk-over-entries.md) | ADR-0036 | Proposed | 不开放 `NTP1` 协议；SDK 只连入口，管理面复用自动化 API（首期仅 .NET） |
-| [需求文档索引](requirements/README.md) | REQ-001A–REQ-001Q | Draft / Accepted / Done | 按日期与主题拆分的需求范围、功能与验收；实现进度见验证状态 |
+| [需求文档索引](requirements/README.md) | REQ-001A–REQ-001R | Draft / Accepted / Done | 按日期与主题拆分的需求范围、功能与验收；实现进度见验证状态 |
 | [HTTP/HTTPS 反向代理需求](requirements/2026-10-12-http-reverse-proxy.md) | REQ-001N | Accepted | 公网与加密互访 HTTP/HTTPS、目标 Agent Host/Origin 策略，A85–A91；证据与目标环境缺口见验证记录 |
 | [HTTP 反向代理设计与 YARP 评估](design/http-reverse-proxy.md) | DES-008 | Draft | 主线已实现的目标 Agent YARP 与虚拟入口；文首说明哪些章节仍是草案 |
 | [目标 Agent HTTP 与隧道复用](adr/0026-http-proxy-over-tcp-tunnels.md) | ADR-0026 | Accepted | 目标端统一处理 HTTP，公网 TLS 透传、互访保持加密；用户明确采用，实际证据见 HTTP 验证 |

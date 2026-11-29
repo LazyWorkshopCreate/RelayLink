@@ -27,6 +27,7 @@ public sealed class SessionRegistry
     }
     public bool TryGet(string clientId, out Session? session) => sessions.TryGetValue(clientId, out session);
     public int Count => sessions.Count;
+    public IReadOnlyList<Session> Snapshot() => sessions.Values.ToArray();
 }
 
 public sealed class Session(Guid sessionId, string clientId, DateTimeOffset connectedAtUtc)
@@ -48,6 +49,82 @@ public sealed class Session(Guid sessionId, string clientId, DateTimeOffset conn
     public DateTimeOffset LastHeartbeatUtc => Heartbeat.Utc;
     public TimeSpan? LastHeartbeatRtt => Heartbeat.Rtt;
     public string? AgentVersion { get; set; }
+    public bool UpdateCapability { get; internal set; }
+    public bool LegacyUnversioned { get; internal set; }
+    public AgentPlatformDescriptor? AgentPlatform { get; internal set; }
+    private readonly object updateGate = new();
+    private UpdatePreparation? preparingUpdate;
+    private int checkingUpdate;
+    private int activePreparationTasks;
+    private int updateBusyReplies;
+
+    internal UpdatePreparation? TryBeginUpdatePreparation(Guid requestId, out bool duplicate)
+    {
+        lock (updateGate)
+        {
+            duplicate = preparingUpdate?.RequestId == requestId;
+            if (preparingUpdate is not null || activePreparationTasks == 2) return null;
+            activePreparationTasks++;
+            return preparingUpdate = new(requestId, LifetimeToken);
+        }
+    }
+
+    internal int ActivePreparationCount { get { lock (updateGate) return activePreparationTasks; } }
+
+    internal void CancelUpdatePreparation(Guid requestId)
+    {
+        lock (updateGate)
+        {
+            if (preparingUpdate is not { } current || current.RequestId != requestId) return;
+            current.MarkCancelled();
+            preparingUpdate = null;
+            current.Cancelling = current.Cancellation.CancelAsync();
+        }
+    }
+
+    internal bool IsPreparationActive(UpdatePreparation request)
+    {
+        lock (updateGate) return ReferenceEquals(preparingUpdate, request) && !request.IsCancelled;
+    }
+
+    internal bool TryBeginUpdateBusyReply()
+    {
+        lock (updateGate)
+        {
+            if (updateBusyReplies == 2) return false;
+            updateBusyReplies++;
+            return true;
+        }
+    }
+
+    internal void EndUpdateBusyReply()
+    {
+        lock (updateGate) updateBusyReplies--;
+    }
+
+    internal async Task EndUpdatePreparationAsync(UpdatePreparation request)
+    {
+        lock (updateGate)
+            if (ReferenceEquals(preparingUpdate, request)) preparingUpdate = null;
+        try { await request.Cancelling; }
+        finally
+        {
+            request.Cancellation.Dispose();
+            lock (updateGate) activePreparationTasks--;
+        }
+    }
+
+    internal sealed class UpdatePreparation(Guid requestId, CancellationToken lifetime)
+    {
+        private int cancelled;
+        internal Guid RequestId { get; } = requestId;
+        internal bool IsCancelled => Volatile.Read(ref cancelled) != 0;
+        internal void MarkCancelled() => Volatile.Write(ref cancelled, 1);
+        internal CancellationTokenSource Cancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        internal Task Cancelling { get; set; } = Task.CompletedTask;
+    }
+    internal bool TryBeginUpdateCheck() => Interlocked.CompareExchange(ref checkingUpdate, 1, 0) == 0;
+    internal void EndUpdateCheck() => Volatile.Write(ref checkingUpdate, 0);
     public byte ProtocolVersion { get; set; } = ProtocolConstants.Version;
     public bool RelayControlReady { get; internal set; }
     public bool MappingEncryptionStatus { get; internal set; }
@@ -166,12 +243,16 @@ public sealed class Session(Guid sessionId, string clientId, DateTimeOffset conn
     public ValueTask SendAsync(Frame frame, CancellationToken cancellationToken) => SendAsync(frame, cancellationToken, false);
     internal ValueTask SendPeerControlAsync(Frame frame, CancellationToken cancellationToken) => SendAsync(frame, cancellationToken, true);
 
-    private async ValueTask SendAsync(Frame frame, CancellationToken cancellationToken, bool peerControl)
+    internal ValueTask SendUpdatePreparationAsync(Frame frame, CancellationToken cancellationToken) =>
+        SendAsync(frame, cancellationToken, peerControl: true, drainOnCancellation: true);
+
+    private async ValueTask SendAsync(Frame frame, CancellationToken cancellationToken, bool peerControl, bool drainOnCancellation = false)
     {
         var writer = ControlWriter ?? throw new InvalidOperationException("Control writer is not available.");
         try
         {
-            if (peerControl) await writer.WriteControlAsync(frame, cancellationToken, LifetimeToken);
+            if (drainOnCancellation) await writer.WriteControlDrainedAsync(frame, cancellationToken, LifetimeToken);
+            else if (peerControl) await writer.WriteControlAsync(frame, cancellationToken, LifetimeToken);
             else await writer.WriteAsync(frame, cancellationToken);
         }
         catch (FrameWriteException)

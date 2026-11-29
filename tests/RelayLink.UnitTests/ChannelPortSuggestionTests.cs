@@ -50,6 +50,7 @@ public sealed class ChannelPortSuggestionTests
             new DashboardConfiguration("127.0.0.1", 18080, 5, new DashboardAdminConfiguration("admin", "unused", 60)),
             "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null)
         {
+            Update = new UpdateConfiguration { Enabled = false },
             Automation = new AutomationConfiguration(true, AutomationConfiguration.LoopbackAddress, 19000, "a.pem", "a.key")
         };
         var client = new ClientConfiguration(1, "agent", "Agent", true, "unused", 10, 10, []);
@@ -63,7 +64,7 @@ public sealed class ChannelPortSuggestionTests
         var server = new ServerConfiguration(1,
             new TunnelConfiguration("127.0.0.1", tunnelPort, false, "", "", 10, 15, 45) { DataPort = dataPort },
             new DashboardConfiguration("127.0.0.1", dashboardPort, 5, new DashboardAdminConfiguration("admin", "unused", 60)),
-            "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null);
+            "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null) { Update = new UpdateConfiguration { Enabled = false } };
         var client = new ClientConfiguration(1, "agent", "Agent", true, "unused", 10, 10, channels);
         return new LoadedConfiguration(server, new Dictionary<string, ClientConfiguration> { [client.ClientId] = client });
     }

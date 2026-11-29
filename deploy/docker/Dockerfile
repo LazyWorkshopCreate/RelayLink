@@ -21,12 +21,15 @@ COPY src/RelayLink.Transport/ src/RelayLink.Transport/
 COPY src/RelayLink.Logging/ src/RelayLink.Logging/
 COPY src/RelayLink.Server/ src/RelayLink.Server/
 COPY --from=admin-web /src/src/RelayLink.AdminWeb/dist/ src/RelayLink.AdminWeb/dist/
+ARG RELAYLINK_VERSION=0.0.0-dev
 RUN dotnet publish src/RelayLink.Server/RelayLink.Server.csproj \
     --configuration Release \
     --no-restore \
     --output /app/publish \
     -p:SkipAdminWebBuild=true \
-    -p:UseAppHost=false
+    -p:UseAppHost=false \
+    -p:Version="$RELAYLINK_VERSION" \
+    -p:InformationalVersion="$RELAYLINK_VERSION"
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app

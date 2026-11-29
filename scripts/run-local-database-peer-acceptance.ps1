@@ -124,6 +124,7 @@ $visitedClient | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path 
 $callerClient | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath (Join-Path $runDir 'clients/db-caller.json') -Encoding utf8
 $serverConfig = @{
     schemaVersion = 1
+    update = @{ enabled = $false }
     tunnel = @{ listenAddress = '127.0.0.1'; port = $controlPort; dataPort = $dataPort; tlsEnabled = $true; certificatePemPath = $serverCert; privateKeyPemPath = $serverKey; trustedCaPemPath = $rootCa; handshakeTimeoutSeconds = 10; heartbeatIntervalSeconds = 5; heartbeatTimeoutSeconds = 20 }
     dashboard = @{ listenAddress = '127.0.0.1'; port = $dashboardPort; refreshSeconds = 1; admin = @{ username = 'admin'; passwordHash = 'PBKDF2-SHA256$210000$AA==$AA=='; sessionLifetimeMinutes = 60 } }
     clientsDirectory = (Join-Path $runDir 'clients')

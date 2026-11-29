@@ -30,7 +30,17 @@ public enum FrameType : byte
     PeerRelayPrepare = 26,
     PeerRelayTargetReady = 27,
     PeerRelayAborted = 28,
+    UpdateStatusPush = 29,
+    UpdateCheckRequest = 30,
+    UpdateCheckResponse = 31,
     Data = 32,
     Fin = 33,
-    Reset = 34
+    Reset = 34,
+    UpdateDownloadRequest = 35,
+    UpdateDownloadPreparing = 36,
+    UpdateDownloadGranted = 37,
+    UpdateDownloadRejected = 38,
+    BindUpdateDownload = 39,
+    UpdateDownloadAccepted = 40,
+    UpdateDownloadCancel = 41
 }

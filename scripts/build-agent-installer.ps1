@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$Version = '1.0.0',
+    [ValidatePattern('\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z')]
+    [string]$Version = '0.0.0-dev',
     [string]$InnoCompiler,
     [ValidateSet('Both', 'SelfContained', 'FrameworkDependent')]
     [string]$Mode = 'Both',
@@ -27,7 +28,6 @@ if ([string]::IsNullOrWhiteSpace($InnoCompiler)) {
 if (-not $InnoCompiler -or -not (Test-Path -LiteralPath $InnoCompiler)) {
     throw 'Inno Setup 6.3+ ISCC.exe is required. Install Inno Setup and pass -InnoCompiler if necessary.'
 }
-if ($Version -notmatch '^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$') { throw 'Version must be a semantic version.' }
 
 if ($Mode -eq 'Both') { $modes = @('SelfContained', 'FrameworkDependent') } else { $modes = @($Mode) }
 foreach ($currentMode in $modes) {
@@ -36,7 +36,7 @@ foreach ($currentMode in $modes) {
     if (Test-Path -LiteralPath $publishDirectory) {
         throw "Publish destination already exists; choose an empty PublishRoot: $publishDirectory"
     }
-    & (Join-Path $PSScriptRoot 'publish.ps1') -RuntimeIdentifier win-x64 -Component Agent -WindowsAgentMode $currentMode -OutputRoot $PublishRoot
+    & (Join-Path $PSScriptRoot 'publish.ps1') -RuntimeIdentifier win-x64 -Component Agent -WindowsAgentMode $currentMode -OutputRoot $PublishRoot -Version $Version
     if ($LASTEXITCODE -ne 0) { throw "Agent publish failed: $currentMode." }
     if (-not (Test-Path -LiteralPath (Join-Path $publishDirectory 'RelayLink.Agent.exe'))) { throw 'Agent executable is missing from publish output.' }
     foreach ($webFile in @('wwwroot/index.html', 'wwwroot/assets/app.js', 'wwwroot/assets/index.css')) {

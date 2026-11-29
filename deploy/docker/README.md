@@ -85,3 +85,9 @@ docker compose -f deploy/docker/compose.yaml logs --tail 200 relaylink-server
 ```
 
 服务重建或重启会断开现有 Agent 和代理连接。若容器立即退出，优先检查日志以及 `.local/docker-server/config/server.json` 中的路径、端口冲突和 TLS 文件。host 网络下端口占用发生在 Docker 主机本身，可用主机工具检查监听状态。
+
+### 借助版本提示升级
+
+查看服务端仪表盘「版本状态」中的上游版本和宿主机命令。先在宿主机备份配置与 SQLite 数据目录，保留原 `RELAYLINK_DOCKER_ROOT`、`RELAYLINK_UID`、`RELAYLINK_GID`、Compose 覆盖文件及自定义参数。切换到目标发行 tag 后，用 `RELAYLINK_VERSION` 将对应 SemVer 注入构建。启动脚本在变量缺省时读取 HEAD 的精确版本 tag，其他源码构建采用 `0.0.0-dev`。启动脚本默认沿用已设置的 `RELAYLINK_DOCKER_ROOT`。升级请加 `-Upgrade` 并复用原来的 `-ComposeFiles`、`-ProjectName`、`-EnvFile` 等参数。缺失现有配置时直接退出。
+
+默认更新缓存位于容器挂载的 `/var/lib/relaylink/updates/`。容器管理页可预缓存发行资产供 Agent 使用。更新 Server 镜像时，在宿主机完成重建与配置检查后验证 `/health/ready`，再检查 Agent 恢复上线。

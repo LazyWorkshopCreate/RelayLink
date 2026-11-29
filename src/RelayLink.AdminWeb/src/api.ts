@@ -53,10 +53,19 @@ async function readErrorMessage(response: Response): Promise<string> {
     return message ? (operationErrors[message] ?? message) : `请求失败（HTTP ${response.status}）`;
 }
 
+export class ApiError extends Error {
+    constructor(
+        readonly status: number,
+        message: string,
+    ) {
+        super(message);
+    }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const response = await fetch(path, { credentials: 'same-origin', cache: 'no-store', ...init });
     if (!response.ok) {
-        throw new Error(await readErrorMessage(response));
+        throw new ApiError(response.status, await readErrorMessage(response));
     }
     return response.status === 204 ? (undefined as T) : (response.json() as Promise<T>);
 }
@@ -81,7 +90,7 @@ export async function downloadAgentConfig(clientId: string): Promise<void> {
         cache: 'no-store',
     });
     if (!response.ok) {
-        throw new Error(await readErrorMessage(response));
+        throw new ApiError(response.status, await readErrorMessage(response));
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);

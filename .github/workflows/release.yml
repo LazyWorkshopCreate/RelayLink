@@ -93,8 +93,12 @@ jobs:
       - name: Restore Server for linux-x64
         run: dotnet restore src/RelayLink.Server/RelayLink.Server.csproj --runtime linux-x64 --configfile NuGet.Config
       - name: Publish self-contained Server
-        run: dotnet publish src/RelayLink.Server/RelayLink.Server.csproj --configuration Release --runtime linux-x64 --self-contained true --no-restore --output artifacts/publish/linux-x64/RelayLink.Server
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: dotnet publish src/RelayLink.Server/RelayLink.Server.csproj --configuration Release --runtime linux-x64 --self-contained true --no-restore --output artifacts/publish/linux-x64/RelayLink.Server -p:Version="$RELEASE_VERSION" -p:InformationalVersion="$RELEASE_VERSION"
       - name: Publish self-contained Agent
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           bash scripts/publish-agent-unix.sh linux-x64
       - name: Archive Server
@@ -161,7 +165,9 @@ jobs:
           RELAYLINK_PNPM_STORE: ${{ runner.tool_cache }}/relaylink-pnpm-store
         run: pnpm --dir src/RelayLink.AgentWeb install --frozen-lockfile --prefer-offline --store-dir "$env:RELAYLINK_PNPM_STORE"
       - name: Publish self-contained Server
-        run: ./scripts/publish.ps1 -RuntimeIdentifier win-x64 -Component Server
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: ./scripts/publish.ps1 -RuntimeIdentifier win-x64 -Component Server -Version $env:RELEASE_VERSION
       - name: Archive Server
         env:
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -251,6 +257,8 @@ jobs:
           RELAYLINK_PNPM_STORE: ${{ runner.tool_cache }}/relaylink-pnpm-store
         run: pnpm --dir src/RelayLink.AgentWeb install --frozen-lockfile --prefer-offline --store-dir "$RELAYLINK_PNPM_STORE"
       - name: Publish Intel and Apple Silicon Agents
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           bash scripts/publish-agent-unix.sh osx-x64
           bash scripts/publish-agent-unix.sh osx-arm64

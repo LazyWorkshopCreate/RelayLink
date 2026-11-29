@@ -12,7 +12,7 @@ public sealed record AgentServerRuntimeSnapshot(string ProfileId, string ServerH
 
 public readonly record struct AgentEnabledProfileChange(string Version, AgentServerProfile Profile);
 
-public sealed class AgentProcessRuntime(AgentProcessConfiguration configuration, AgentConfigurationPath path, ILoggerFactory loggerFactory) : IHostedService
+public sealed class AgentProcessRuntime(AgentProcessConfiguration configuration, AgentConfigurationPath path, ILoggerFactory loggerFactory, AgentUpdateCoordinator? updates = null) : IHostedService
 {
     private readonly Dictionary<string, Context> contexts = new(StringComparer.Ordinal);
     private readonly object gate = new();
@@ -281,7 +281,7 @@ public sealed class AgentProcessRuntime(AgentProcessConfiguration configuration,
         var status = new AgentStatus(server);
         var diagnostics = new AgentDiagnosticLog(server);
         var quota = new AgentConnectionQuota(profile.MaxConnections, profile.MaxPendingConnections);
-        var worker = new ControlSessionWorker(server, status, diagnostics, quota, loggerFactory.CreateLogger<ControlSessionWorker>());
+        var worker = new ControlSessionWorker(server, status, diagnostics, quota, loggerFactory.CreateLogger<ControlSessionWorker>(), updates);
         return new Context(server, profile.Enabled, status, quota, worker);
     }
 

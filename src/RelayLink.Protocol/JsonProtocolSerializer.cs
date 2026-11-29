@@ -20,6 +20,7 @@ public static class JsonProtocolSerializer
     {
         if (protocolVersion == ProtocolConstants.Version) return Serialize(value);
         if (protocolVersion is not (3 or 4)) throw new ProtocolException("Unsupported protocol version.");
+        if (value is UpdateDownloadCancelMessage) throw new ProtocolException("Update cancellation requires protocol v5.");
         var node = JsonSerializer.SerializeToNode(value, Options);
         RemoveNewFields(node, protocolVersion);
         return JsonSerializer.SerializeToUtf8Bytes(node, Options);
@@ -36,6 +37,10 @@ public static class JsonProtocolSerializer
             obj.Remove("mappingEncryptionStatus");
             if (obj.ContainsKey("mappingId") && obj.ContainsKey("accessSecret")) obj.Remove("endToEndEncryptionEnabled");
             obj.Remove("relayBinding");
+            obj.Remove("updateCapability");
+            obj.Remove("platform");
+            obj.Remove("serverVersion");
+            obj.Remove("updateServiceState");
             if (version == 3) { obj.Remove("transportProtocol"); obj.Remove("udpIdleTimeoutSeconds"); }
             foreach (var property in obj) RemoveNewFields(property.Value, version);
         }

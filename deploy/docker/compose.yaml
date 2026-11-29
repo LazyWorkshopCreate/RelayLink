@@ -6,6 +6,8 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
+      args:
+        RELAYLINK_VERSION: ${RELAYLINK_VERSION:-0.0.0-dev}
     # Dynamic proxy listener ports and host-loopback dashboard access require host networking on Linux Docker Engine.
     # For static bridge networking without dynamic listener ports, combine with deploy/docker/compose.bridge.yaml.
     network_mode: host

@@ -23,6 +23,7 @@ import {
     X,
 } from 'lucide-react';
 import { api, downloadAgentConfig, enc, fmt, hasAllTags, parseTags, time } from './api';
+import { useServerUpdates, type ServerUpdate } from './components/ServerUpdates';
 import { AuditModal } from './components/AuditModal';
 import { AutomationModal } from './components/AutomationModal';
 import { CopyEndpointButton, Modal, NumberField, TrafficChart } from './components/Modal';
@@ -101,6 +102,11 @@ function ChannelStatus({ client, channel }: { client: Client; channel: Channel }
 
 export function App() {
     const [session, setSession] = useState<Session>({ authenticated: false });
+    const [updateSummary, setUpdateSummary] = useState<ServerUpdate>();
+    const clearUpdateSession = useCallback(() => {
+        setSession((current) => ({ ...current, authenticated: false, csrfToken: undefined }));
+    }, []);
+    const updates = useServerUpdates(updateSummary, session, clearUpdateSession);
     const [overview, setOverview] = useState<Overview | null>(null);
     const [clients, setClients] = useState<ViewClient[]>([]);
     const [securityGroups, setSecurityGroups] = useState<SecurityGroup[]>([]);
@@ -209,6 +215,7 @@ export function App() {
                 if (seq !== refreshSeqRef.current) return;
                 setSession(nextSession);
                 setOverview(firstPage.overview);
+                setUpdateSummary(firstPage.update);
                 setClients(allClients);
                 setUpdatedAt(Date.now());
                 setRefreshError('');
@@ -733,6 +740,7 @@ export function App() {
                     </span>
                 </div>
                 <div className="top-actions">
+                    {updates.entry}
                     <span className="live-label">
                         <span className={`live-dot${stale ? ' stale' : ''}`} />{' '}
                         {stale ? '数据已过期' : '实时监控'}
@@ -768,6 +776,7 @@ export function App() {
                     )}
                 </div>
             </header>
+            {updates.banner}
             <main className="main">
                 <section className="page-intro">
                     <div>
@@ -936,6 +945,22 @@ export function App() {
                                         <div>
                                             <div className="client-name">
                                                 {client.displayName}{' '}
+                                                {client.legacyUnversioned ? (
+                                                    <small>旧版 (&lt; v0.1.0-rc.17)</small>
+                                                ) : (
+                                                    client.agentVersion && (
+                                                        <small>v{client.agentVersion}</small>
+                                                    )
+                                                )}
+                                                {client.agentPlatform && (
+                                                    <small> {client.agentPlatform.runtimeId}</small>
+                                                )}
+                                                {client.agentUpdateAvailable && (
+                                                    <small>
+                                                        {' '}
+                                                        · 可更新至 v{client.recommendedAgentVersion}
+                                                    </small>
+                                                )}
                                                 <span
                                                     className={`badge ${!client.enabled ? 'disabled' : client.online ? 'online' : 'offline'}`}
                                                 >
@@ -1359,6 +1384,7 @@ export function App() {
                 </footer>
             </main>
 
+            {updates.dialog}
             <AuditModal
                 open={auditOpen}
                 onClose={() => {

@@ -1063,7 +1063,7 @@ public sealed class PeerConnectionTests
                 new TunnelConfiguration("127.0.0.1", TunnelPort, true, certificatePath, keyPath, 10, 15, 45) { DataPort = DataPort },
                 new DashboardConfiguration("127.0.0.1", DashboardPort, 5, new DashboardAdminConfiguration("admin", PasswordHash(), 60)),
                 clients, new LimitsConfiguration(50, 20, 50, 10, 20, 120, 300),
-                new HistoryConfiguration(true, Path.Combine(directory, "traffic.db")));
+                new HistoryConfiguration(true, Path.Combine(directory, "traffic.db"))) { Update = new UpdateConfiguration { Enabled = false } };
             var serverPath = Path.Combine(directory, "server.json");
             await File.WriteAllTextAsync(serverPath, JsonSerializer.Serialize(serverConfig, json));
             // Echo listeners bind port 0 while these sockets are still held, so they cannot

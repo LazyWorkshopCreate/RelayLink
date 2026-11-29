@@ -1,3 +1,5 @@
+import type { ServerUpdate } from './components/ServerUpdates';
+
 export type Session = {
     authenticated: boolean;
     csrfToken?: string;
@@ -36,6 +38,11 @@ export type Client = {
     online: boolean;
     e2eCertificateSha256?: string;
     lastHeartbeatUtc?: string;
+    agentVersion?: string | null;
+    legacyUnversioned?: boolean;
+    agentPlatform?: { runtimeId: string } | null;
+    agentUpdateAvailable?: boolean;
+    recommendedAgentVersion?: string | null;
     maxConnections: number;
     maxPendingConnections: number;
 };
@@ -102,6 +109,8 @@ export type LiveConnection = {
 };
 
 export type AuditRow = {
+    targetVersion?: string | null;
+    assetName?: string | null;
     eventId: string;
     occurredAtUtc: string;
     eventType: string;
@@ -164,6 +173,10 @@ export type AutomationChange = {
 };
 
 export const auditLabels: Record<string, string> = {
+    update_check_triggered: '检查更新已受理',
+    update_asset_cached: '发行资产已校验入库',
+    update_agent_download_granted: 'Agent 下载已授权',
+    update_agent_download_sent: '更新包已发送给 Agent',
     admin_login_success: '管理员登录成功',
     admin_login_failure: '管理员登录失败',
     admin_logout: '管理员退出',
@@ -195,6 +208,7 @@ export const auditLabels: Record<string, string> = {
 
 export type ViewClient = Client & { channels: Channel[]; mappings: Mapping[] };
 export type DashboardSnapshot = {
+    update?: ServerUpdate;
     snapshotTimeUtc: string;
     page: number;
     pageSize: number;

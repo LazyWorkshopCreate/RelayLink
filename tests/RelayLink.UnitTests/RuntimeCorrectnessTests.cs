@@ -256,7 +256,7 @@ public sealed class RuntimeCorrectnessTests
         var server = new ServerConfiguration(1,
             new TunnelConfiguration("127.0.0.1", 7443, false, "", "", 10, 15, 45),
             new DashboardConfiguration("127.0.0.1", 18080, 5, new DashboardAdminConfiguration("admin", "unused", 60)),
-            "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null);
+            "clients", new LimitsConfiguration(100, 20, 10, 10, 20, 120, 300), null) { Update = new UpdateConfiguration { Enabled = false } };
         return new LoadedConfiguration(server, new Dictionary<string, ClientConfiguration> { [client.ClientId] = client });
     }
 
@@ -287,6 +287,7 @@ public sealed class RuntimeCorrectnessTests
             File.WriteAllText(serverPath, JsonSerializer.Serialize(new
             {
                 schemaVersion = 1,
+                update = new { enabled = false },
                 tunnel = new { listenAddress = "127.0.0.1", port = FreePort(), dataPort = FreePort(), tlsEnabled = false, certificatePemPath = "", privateKeyPemPath = "", handshakeTimeoutSeconds = 10, heartbeatIntervalSeconds = 15, heartbeatTimeoutSeconds = 45 },
                 dashboard = new { listenAddress = "127.0.0.1", port = FreePort(), refreshSeconds = 5, admin = new { username = "admin", passwordHash = "PBKDF2-SHA256$100000$AA==$AA==", sessionLifetimeMinutes = 60 } },
                 clientsDirectory = ClientsDirectory,

@@ -6,6 +6,7 @@
     <PublishSingleFile>true</PublishSingleFile>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="..\RelayLink.Protocol\RelayLink.Protocol.csproj" />
     <ProjectReference Include="..\RelayLink.AutomationClient\RelayLink.AutomationClient.csproj" />
   </ItemGroup>
 </Project>

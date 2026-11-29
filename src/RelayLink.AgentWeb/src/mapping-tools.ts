@@ -1,4 +1,4 @@
-type MappingEndpoint = {
+export type MappingEndpoint = {
     enabled: boolean;
     applicationProtocol?: "raw" | "http";
     httpState?: string | null;
@@ -7,15 +7,7 @@ type MappingEndpoint = {
     localAddress: string | null;
 };
 
-type MappingTools =
-    | { kind: "web"; url: string }
-    | {
-          kind: "raw";
-          address: string;
-          sshUrl: string;
-          sshCommand: string;
-          rdpFile: string | null;
-      };
+type MappingTools = { kind: "web"; url: string };
 
 export function mappingPresence(
     mapping: MappingEndpoint,
@@ -25,16 +17,13 @@ export function mappingPresence(
     if (!serverOnline || !mapping.localAddress) return "offline";
     if (
         mapping.applicationProtocol === "http" &&
-        mappingTools(mapping, false)?.kind !== "web"
+        mappingTools(mapping)?.kind !== "web"
     )
         return "offline";
     return "online";
 }
 
-export function mappingTools(
-    mapping: MappingEndpoint,
-    supportsRdp: boolean,
-): MappingTools | null {
+export function mappingTools(mapping: MappingEndpoint): MappingTools | null {
     if (
         !mapping.enabled ||
         (mapping.transportProtocol ?? "tcp") !== "tcp" ||
@@ -94,15 +83,5 @@ export function mappingTools(
         }
     }
 
-    if (mapping.applicationProtocol && mapping.applicationProtocol !== "raw")
-        return null;
-
-    const address = `127.0.0.1:${port}`;
-    return {
-        kind: "raw",
-        address,
-        sshUrl: `ssh://${address}`,
-        sshCommand: `ssh -p ${port} 127.0.0.1`,
-        rdpFile: supportsRdp ? `full address:s:${address}\r\n` : null,
-    };
+    return null;
 }

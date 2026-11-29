@@ -1,3 +1,67 @@
+.update-banner {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 12px max(20px, calc((100vw - 1440px) / 2));
+    border-bottom: 1px solid #c7d8fb;
+    background: #edf4ff;
+    color: #234481;
+}
+.update-banner strong {
+    margin-right: 12px;
+}
+.update-banner progress {
+    accent-color: #315fe4;
+}
+.update-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 9px;
+}
+.update-banner a,
+.update-actions a {
+    color: #214eb9;
+    font-weight: 600;
+}
+.update-details pre,
+.update-dialog pre {
+    max-height: 22rem;
+    overflow: auto;
+    background: #f2f5fa;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    padding: 12px;
+}
+
+.update-dialog {
+    width: min(720px, calc(100% - 32px));
+    max-height: calc(100% - 32px);
+    color: inherit;
+    border: 1px solid #dce4f0;
+    border-radius: 14px;
+    padding: 20px;
+    overflow: auto;
+    overflow-wrap: anywhere;
+}
+.update-dialog::backdrop {
+    background: #1c284066;
+}
+.update-dialog header {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: center;
+}
+.update-dialog header h2 {
+    margin: 0;
+}
+.update-dialog li {
+    margin-block: 8px;
+}
 :root {
     font-family: "DM Sans", "Noto Sans SC", system-ui, sans-serif;
     color: #1c2840;
@@ -328,29 +392,9 @@ button:disabled {
     gap: 4px;
     max-width: 100%;
 }
-.agent-tool-actions {
-    max-width: 100%;
-}
-.agent-tool-actions > summary {
-    color: #315fe4;
-    cursor: pointer;
-}
-.agent-tool-links {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 4px 8px;
-}
 .agent-tool-link {
     color: #315fe4;
     text-decoration: underline;
-}
-button.agent-tool-link {
-    border: 0;
-    background: none;
-    padding: 0;
-    font: inherit;
-    cursor: pointer;
 }
 .copy-button {
     border: 0;
@@ -367,14 +411,6 @@ button.agent-tool-link {
 }
 .copy-button:hover {
     background: #eef3fb;
-    color: #315fe4;
-}
-.copy-button.with-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    width: auto;
-    padding: 0 3px;
     color: #315fe4;
 }
 .copy-button.copied {

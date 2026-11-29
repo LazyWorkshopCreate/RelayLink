@@ -53,6 +53,7 @@ public sealed class FrameReader(Stream stream, TimeSpan? partialFrameTimeout = n
             throw new ProtocolException("Frame payload exceeds its allowed limit.");
         }
 
+        FrameConstraints.ValidateVersion(type, header[4]);
         FrameConstraints.ValidateLength(type, (int)payloadLength);
         var payload = new byte[(int)payloadLength];
         if (payload.Length > 0 && await ReadAtLeastAsync(payload, allowEndOfStream: false, startTimeoutImmediately: true, cancellationToken) != payload.Length)

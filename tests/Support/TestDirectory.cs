@@ -10,10 +10,13 @@ public sealed class TestDirectory : IDisposable
 {
     public string Path { get; }
 
-    public TestDirectory(string prefix = "relaylink-")
+    public TestDirectory(string prefix = "relaylink-", bool secureAncestry = false)
     {
         if (string.IsNullOrWhiteSpace(prefix)) throw new ArgumentException("A prefix is required.", nameof(prefix));
-        Path = Directory.CreateTempSubdirectory(prefix).FullName;
+        Path = secureAncestry && OperatingSystem.IsWindows()
+            ? Directory.CreateDirectory(System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                prefix + Guid.NewGuid().ToString("N"))).FullName
+            : Directory.CreateTempSubdirectory(prefix).FullName;
         try
         {
             Restrict(Path);

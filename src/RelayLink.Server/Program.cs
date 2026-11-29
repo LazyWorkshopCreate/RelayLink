@@ -18,7 +18,7 @@ var loader = new ConfigurationLoader();
 LoadedConfiguration loaded;
 try
 {
-    loaded = loader.Load(parsed.ConfigurationPath);
+    loaded = loader.Load(parsed.ConfigurationPath, parsed.CheckOnly);
 }
 catch (ConfigurationException exception)
 {
@@ -27,7 +27,7 @@ catch (ConfigurationException exception)
     return 2;
 }
 
-foreach (var path in SecretFilePermissions.FindLoose(SecretFilePermissions.SensitivePaths(parsed.ConfigurationPath, loaded)))
+foreach (var path in SecretFilePermissions.FindLoose(SecretFilePermissions.SensitivePaths(parsed.ConfigurationPath, loaded), parsed.CheckOnly))
 {
     var warning = SecretFilePermissions.LooseWarning(path);
     logger?.Error(warning);
@@ -112,6 +112,16 @@ try
     builder.Services.AddSingleton(loaded);
     builder.Services.AddSingleton(loader);
     builder.Services.AddSingleton<SessionRegistry>();
+    builder.Services.AddSingleton(loaded.Server.Update!);
+    // An embedded host may supply a transport object. Configuration and environment variables cannot set this value.
+    if (AppContext.GetData("RelayLink.ReleaseHttpMessageHandler") is HttpMessageHandler releaseTransport)
+        builder.Services.AddSingleton(sp => new GitHubReleaseClient(sp.GetRequiredService<UpdateConfiguration>(), releaseTransport));
+    else
+        builder.Services.AddSingleton<GitHubReleaseClient>();
+    builder.Services.AddSingleton<UpdateCacheStore>();
+    builder.Services.AddSingleton<UpdateDownloadRegistry>();
+    builder.Services.AddSingleton<UpdateCheckService>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<UpdateCheckService>());
     builder.Services.AddSingleton<AuthenticationService>();
     builder.Services.AddSingleton<ServerRuntime>();
     builder.Services.AddSingleton<PendingConnectionRegistry>();
@@ -176,6 +186,11 @@ try
         AutomationEndpoints.Map(app);
     }
 
+    UpdateEndpoints.Map(app, new RelayLink.Protocol.UpdateBackupTargets(Path.GetFullPath(parsed.ConfigurationPath),
+        loaded.Server.ClientsDirectory, loaded.Server.Audit?.FilePath,
+        loaded.Server.History is { } history ? TrafficHistoryService.DatabasePath(history.FilePath) : null,
+        app.Services.GetRequiredService<AutomationStore>().DatabasePath, CacheDirectory: loaded.Server.Update!.CacheDirectory,
+        LogDirectory: Path.GetFullPath(logDirectory)));
     app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));
     app.MapGet("/health/ready", (ServerRuntime runtime) => runtime.IsReady
         ? Results.Ok(new { status = "ready" })
@@ -310,9 +325,9 @@ try
         halfCloseDrainTimeoutSeconds = runtime.Configuration.Server.Limits.HalfCloseDrainTimeoutSeconds
         });
     });
-    app.MapGet("/api/v1/dashboard/snapshot", (HttpRequest request, ServerRuntime runtime, MetricsRegistry metrics, ProxyListenerService proxy) =>
-        GetDashboardSnapshot(request, runtime, metrics, proxy));
-    app.MapGet("/api/v1/clients", (HttpRequest request, ServerRuntime runtime) =>
+    app.MapGet("/api/v1/dashboard/snapshot", (HttpRequest request, ServerRuntime runtime, MetricsRegistry metrics, ProxyListenerService proxy, UpdateCheckService updates) =>
+        GetDashboardSnapshot(request, runtime, metrics, proxy, updates));
+    app.MapGet("/api/v1/clients", (HttpRequest request, ServerRuntime runtime, UpdateCheckService updates) =>
     {
         var query = request.Query["query"].ToString();
         var status = request.Query["status"].ToString();
@@ -330,7 +345,7 @@ try
             {
                 var online = runtime.Sessions.TryGet(client.ClientId, out var session);
                 var heartbeat = session?.Heartbeat;
-                return new { clientId = client.ClientId, displayName = client.DisplayName, tags = client.Tags, enabled = client.Enabled, client.E2eCertificateSha256, client.MaxConnections, client.MaxPendingConnections, online, connectedAtUtc = session?.ConnectedAtUtc, lastHeartbeatUtc = heartbeat?.Utc, heartbeatRttMs = heartbeat?.Rtt?.TotalMilliseconds, agentVersion = session?.AgentVersion };
+                return new { clientId = client.ClientId, displayName = client.DisplayName, tags = client.Tags, enabled = client.Enabled, client.E2eCertificateSha256, client.MaxConnections, client.MaxPendingConnections, online, connectedAtUtc = session?.ConnectedAtUtc, lastHeartbeatUtc = heartbeat?.Utc, heartbeatRttMs = heartbeat?.Rtt?.TotalMilliseconds, agentVersion = session?.AgentVersion, legacyUnversioned = session?.LegacyUnversioned ?? false, agentPlatform = session?.AgentPlatform, agentUpdateSupported = session?.UpdateCapability ?? false, agentUpdateAvailable = updates.IsAvailable(session), recommendedAgentVersion = updates.Recommended(session) };
             })
             .ToArray();
         return Results.Ok(new { snapshotTimeUtc = DateTimeOffset.UtcNow, page, pageSize, total = matches.Length, clients });
@@ -530,7 +545,7 @@ static object MappingView(OutboundMappingConfiguration mapping, LoadedConfigurat
     };
 }
 
-static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, MetricsRegistry metrics, ProxyListenerService proxy)
+static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, MetricsRegistry metrics, ProxyListenerService proxy, UpdateCheckService updates)
 {
     if (!TryPositiveQuery(request, "page", 1, int.MaxValue, out var page) ||
         !TryPositiveQuery(request, "pageSize", 100, 100, out var pageSize))
@@ -605,6 +620,11 @@ static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, 
                 lastHeartbeatUtc = heartbeat?.Utc,
                 heartbeatRttMs = heartbeat?.Rtt?.TotalMilliseconds,
                 agentVersion = session?.AgentVersion,
+                legacyUnversioned = session?.LegacyUnversioned ?? false,
+                agentPlatform = session?.AgentPlatform,
+                agentUpdateSupported = session?.UpdateCapability ?? false,
+                agentUpdateAvailable = updates.IsAvailable(session),
+                recommendedAgentVersion = updates.Recommended(session),
                 channels,
                 mappings
             };
@@ -629,7 +649,7 @@ static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, 
         tcpIdleTimeoutSeconds = runtime.Configuration.Server.Limits.TcpIdleTimeoutSeconds,
         halfCloseDrainTimeoutSeconds = runtime.Configuration.Server.Limits.HalfCloseDrainTimeoutSeconds
     };
-    return Results.Ok(new { snapshotTimeUtc, page, pageSize, total = allClients.Length, overview, clients = pageClients });
+    return Results.Ok(new { snapshotTimeUtc, page, pageSize, total = allClients.Length, overview, clients = pageClients, update = updates.Status() });
 }
 
 static (string ConfigurationPath, bool CheckOnly, string? LogDirectory) ParseArguments(string[] arguments)

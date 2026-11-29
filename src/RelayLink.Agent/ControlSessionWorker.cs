@@ -9,7 +9,7 @@ using RelayLink.Transport;
 
 namespace RelayLink.Agent;
 
-public sealed class ControlSessionWorker(AgentConfiguration configuration, AgentStatus status, AgentDiagnosticLog diagnostics, AgentConnectionQuota quota, ILogger<ControlSessionWorker> logger) : BackgroundService
+public sealed class ControlSessionWorker(AgentConfiguration configuration, AgentStatus status, AgentDiagnosticLog diagnostics, AgentConnectionQuota quota, ILogger<ControlSessionWorker> logger, AgentUpdateCoordinator? updates = null) : BackgroundService
 {
     private readonly HttpProxyRuntime httpProxy = new(configuration, logger);
     private TimeSpan halfCloseDrainTimeout = TimeSpan.FromSeconds(300);
@@ -77,8 +77,8 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
         var reader = new FrameReader(tls);
         var writer = new FrameWriter(tls);
         var offerRelayControl = tls is SslStream { IsAuthenticated: true, IsEncrypted: true };
-        await writer.WriteAsync(new Frame(FrameType.Register, JsonProtocolSerializer.Serialize(new RegisterMessage(configuration.ClientId, configuration.Secret, GetType().Assembly.GetName().Version?.ToString() ?? "0.0.0", identity.Fingerprint)
-        { RelayControlReady = offerRelayControl, MappingEncryptionStatus = true })), handshakeTimeout.Token);
+        await writer.WriteAsync(new Frame(FrameType.Register, JsonProtocolSerializer.Serialize(new RegisterMessage(configuration.ClientId, configuration.Secret, RelayLinkVersion.CurrentSemVer, identity.Fingerprint)
+        { RelayControlReady = offerRelayControl, MappingEncryptionStatus = true, UpdateCapability = updates?.Enabled == true, Platform = updates?.Platform })), handshakeTimeout.Token);
         var accepted = await reader.ReadAsync(ProtocolConstants.MaxControlPayloadLength, handshakeTimeout.Token);
         if (accepted?.Type == FrameType.Error) throw AgentPermanentException.FromServerError(accepted, "registration");
         if (accepted?.Type != FrameType.RegisterAccepted) throw new ProtocolException("Expected RegisterAccepted.");
@@ -111,6 +111,11 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
         var startSignals = new ConcurrentDictionary<Guid, TaskCompletionSource>();
         var openTasks = new ConcurrentDictionary<long, Task>();
         long nextOpenTaskId = 0;
+        var updateConnection = updates?.Enabled == true ? new AgentUpdateConnection(configuration, registration.SessionId, writer,
+            sessionCancellation.Token, RelayLinkSemVer.Parse(registration.ServerVersion)?.Version,
+            registration.UpdateServiceState == "disabled" ? "server_update_disabled" :
+                registration.UpdateCapability && reader.ProtocolVersion == 5 ? "enabled" : "server_unsupported") : null;
+        if (updateConnection is not null) updates!.Connect(updateConnection);
         try
         {
             while (!sessionCancellation.IsCancellationRequested)
@@ -123,6 +128,14 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
                 {
                     var ping = JsonProtocolSerializer.Deserialize<PingMessage>(frame.Payload.Span);
                     await writer.WriteAsync(new Frame(FrameType.Pong, JsonProtocolSerializer.Serialize(new PongMessage(ping.Sequence))), stoppingToken);
+                    continue;
+                }
+
+                if (frame.Type is FrameType.UpdateStatusPush or FrameType.UpdateCheckResponse or FrameType.UpdateDownloadPreparing or
+                    FrameType.UpdateDownloadGranted or FrameType.UpdateDownloadRejected)
+                {
+                    if (updateConnection is not { Supported: true }) throw new ProtocolException("Updates were not negotiated.");
+                    updates!.Receive(updateConnection, frame);
                     continue;
                 }
 
@@ -193,6 +206,7 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
         {
             sessionCancellation.Cancel();
             foreach (var signal in startSignals.Values) signal.TrySetCanceled();
+            if (updateConnection is not null) updates!.Disconnect(updateConnection);
             status.SetOffline();
             try { await Task.WhenAll(openTasks.Values.ToArray()); }
             catch (OperationCanceledException) when (sessionCancellation.IsCancellationRequested) { }

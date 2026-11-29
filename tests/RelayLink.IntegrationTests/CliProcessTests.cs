@@ -81,6 +81,7 @@ public sealed class CliProcessTests : IAsyncLifetime
         File.WriteAllText(serverPath, $$"""
             {
               "schemaVersion": 1,
+              "update": { "enabled": false },
               "tunnel": {
                 "listenAddress": "127.0.0.1", "port": {{tunnelPort}}, "dataPort": {{dataPort}}, "tlsEnabled": false,
                 "certificatePemPath": "", "privateKeyPemPath": "",

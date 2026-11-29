@@ -77,6 +77,7 @@ $agentAPath = Join-Path $runDirectory 'agent-a\agent.json'
 $agentBPath = Join-Path $runDirectory 'agent-b\agent.json'
 Save-Json @{
     schemaVersion = 1
+    update = @{ enabled = $false }
     tunnel = @{ listenAddress = '127.0.0.1'; port = $controlPort; dataPort = $dataPort; tlsEnabled = $false; certificatePemPath = ''; privateKeyPemPath = ''; handshakeTimeoutSeconds = 10; heartbeatIntervalSeconds = 5; heartbeatTimeoutSeconds = 20 }
     dashboard = @{ listenAddress = '127.0.0.1'; port = $dashboardPort; refreshSeconds = 1; admin = @{ username = 'admin'; passwordHash = 'PBKDF2-SHA256$210000$AA==$AA=='; sessionLifetimeMinutes = 60 } }
     clientsDirectory = (Join-Path $runDirectory 'clients')

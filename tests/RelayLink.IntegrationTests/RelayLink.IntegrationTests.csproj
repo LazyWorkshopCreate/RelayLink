@@ -2,6 +2,9 @@
   <PropertyGroup>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <OutputType>Exe</OutputType>
+    <StartupObject>RelayLink.IntegrationTests.UpdateServerFixtureHost</StartupObject>
+    <InformationalVersion>999.0.0</InformationalVersion>
   </PropertyGroup>
   <PropertyGroup Condition="'$(EnablePeerTlsTests)' == 'true'">
     <DefineConstants>$(DefineConstants);PEER_TLS_TESTS</DefineConstants>

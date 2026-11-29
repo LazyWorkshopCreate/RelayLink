@@ -3,6 +3,8 @@ import { fmt, time } from '../api';
 import { auditLabels, type AuditPage } from '../types';
 
 const outcomes: Record<string, string> = {
+    accepted: '已受理',
+    closed: '已关闭',
     success: '成功',
     denied: '已拒绝',
     rejected: '已拒绝',
@@ -133,7 +135,14 @@ export function AuditModal({
                         {page.events.map((item) => (
                             <tr key={item.eventId}>
                                 <td>{time(item.occurredAtUtc)}</td>
-                                <td>{auditLabels[item.eventType] || item.eventType}</td>
+                                <td>
+                                    {auditLabels[item.eventType] || item.eventType}
+                                    {item.targetVersion && (
+                                        <div>
+                                            v{item.targetVersion} {item.assetName}
+                                        </div>
+                                    )}
+                                </td>
                                 <td
                                     title={`${item.outcome}${item.reasonCode ? ` · ${item.reasonCode}` : ''}`}
                                 >

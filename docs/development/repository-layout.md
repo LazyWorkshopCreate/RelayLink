@@ -2,8 +2,8 @@
 
 文档 ID：DEV-001\
 状态：Active\
-版本：v1.15.0\
-更新日期：2026-11-25
+版本：v1.15.1\
+更新日期：2026-11-28
 
 ```text
 RelayLink/
@@ -17,6 +17,7 @@ RelayLink/
 ├── website/                  GitHub Pages 产品与使用网站源码
 ├── docs/
 │   ├── README.md             文档索引
+│   ├── research/             调研报告与技术选型依据
 │   ├── requirements/         需求和验收标准
 │   ├── design/               技术设计与协议说明
 │   ├── adr/                  架构决策记录
@@ -25,7 +26,7 @@ RelayLink/
 │   ├── testing/              验证状态和测试证据
 │   └── intro/                对外介绍材料的源、插图与重建脚本
 ├── src/
-│   ├── RelayLink.Protocol/   帧协议、DTO、错误码
+│   ├── RelayLink.Protocol/   帧协议、DTO、错误码、共享版本、平台探测和更新命令辅助
 │   ├── RelayLink.Transport/  TLS、转发和连接生命周期
 │   ├── RelayLink.Logging/    Serilog 文件日志、级别分流与轮转保留策略
 │   ├── RelayLink.AdminWeb/         React/TypeScript 管理端源码和构建配置
@@ -55,9 +56,9 @@ RelayLink/
 
 - HTTP/HTTPS 宿主与 YARP 位于 RelayLink.Agent/HttpProxyRuntime.cs；PeerApplicationStream 在 Transport 解开既有互访 TLS 应用记录，Protocol 定义 v5 HTTP 配置/上下文/状态；Server 负责集中配置、版本/readiness 及中继。业务 HTTP 虚拟入口不创建 OS socket，现有状态页独立。部署与证据见 [运维](../operations/http-reverse-proxy.md) 和 [验证](../testing/http-reverse-proxy-verification.md)。
 
-- AgentWeb 根据本机状态页的互访入口提供浏览器链接、SSH 命令和 Windows 远程桌面连接文件。行为见 [ADR-0042](../adr/0042-agent-native-tool-links.md)。
+- AgentWeb 为已就绪的 HTTP/HTTPS 互访入口提供浏览器链接与 URL 复制，为普通 TCP 与单播 UDP 入口提供本机地址展示与复制（原普通 TCP 入口「连接方式」菜单已按 [REQ-001Q](../requirements/2026-11-28-remove-agent-connection-menu.md) 移除）。
 
-- 当前已进入开发阶段，根目录使用 `RelayLink.slnx` 与各项目 csproj。共享库不得依赖 Server 或 Agent；Protocol 不依赖宿主和配置文件 I/O。
+- 当前已进入开发阶段，根目录使用 `RelayLink.slnx` 与各项目 csproj。共享库不得依赖 Server 或 Agent；Protocol 不依赖宿主。除共享更新平台探测、目录权限校验与外部升级命令辅助所需的系统路径检查外，Protocol 不访问宿主文件系统，也不承载配置文件读写。
 - Server 与 Agent 通过 `RelayLink.Logging` 复用文件日志策略；组件分别决定日志目录与名称，日志库不依赖协议、运行配置或业务载荷。
 - 各目录剩余的 `.gitkeep` 仅标识尚未放入对应类别的实际文件；出现实际内容时应删除该占位。
 - config/examples 仅存脱敏示例，命名 `*.example.json`。真实部署配置放仓库外；临时本地配置如必须留在仓库目录，放被忽略的 `.local/`。

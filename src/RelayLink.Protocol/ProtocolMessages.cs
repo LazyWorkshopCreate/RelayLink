@@ -8,6 +8,10 @@ public sealed record RegisterMessage(string ClientId, string Secret, string Agen
     public bool RelayControlReady { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool MappingEncryptionStatus { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool UpdateCapability { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AgentPlatformDescriptor? Platform { get; init; }
 }
 public sealed record RegisterAcceptedMessage(Guid SessionId, string ConfigVersion, ClientConfigSnapshot Config, int HeartbeatIntervalSeconds, int HeartbeatTimeoutSeconds)
 {
@@ -16,6 +20,12 @@ public sealed record RegisterAcceptedMessage(Guid SessionId, string ConfigVersio
     public int TcpIdleTimeoutSeconds { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool RelayControlReady { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool UpdateCapability { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ServerVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? UpdateServiceState { get; init; }
 }
 public sealed record ConfigAckMessage(Guid SessionId, string ConfigVersion);
 public sealed record ConfigUpdateMessage(Guid SessionId, string ConfigVersion, ClientConfigSnapshot Config);

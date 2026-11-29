@@ -216,14 +216,12 @@ Windows 已有安装时：
 
 ### 7.1 从 Agent 本机页连接互访入口
 
-在 Agent 本机页找到在线、已启用且已有本机地址的互访入口，按目标服务选择连接方式。
+在 Agent 本机页找到在线、已启用且已有本机地址的互访入口，按目标服务类型连接。
 
-- HTTP/HTTPS 反向代理入口使用页面列出的完整 URL，包含协议、主机名和端口。HTTPS 继续遵循[证书和名称要求](http-reverse-proxy.md)。
-- 普通 TCP 入口可用 `ssh://` 打开系统已登记的 SSH 工具。系统没有相应处理器时，复制页面给出的 SSH 命令，在终端执行。按目标主机要求指定登录用户名。
-- Windows 访问 RDP 目标时，从普通 TCP 入口下载 `.rdp` 连接文件，再用系统远程桌面打开。文件只包含下载时的本机入口地址。入口端口变化后重新下载。[远程桌面连接说明](https://learn.microsoft.com/zh-cn/windows-server/administration/windows-commands/mstsc)
-- UDP 入口可复制本机地址，在对应的 UDP 应用中使用。
+- HTTP/HTTPS 反向代理入口显示已就绪的完整 URL，可直接点击打开或点击复制；HTTPS 继续遵循[证书和名称要求](http-reverse-proxy.md)。
+- 普通 TCP 与单播 UDP 入口显示并可复制本机 `127.0.0.1:<端口>` 访问地址，在对应的客户端工具中使用。
 
-登录和证书确认由操作系统或所选工具处理。
+登录和证书确认由操作系统或所选客户端工具处理。
 
 ## 8. 通过互访访问 Server 管理页
 
@@ -293,3 +291,15 @@ RDP 初始协商成功或双向已有字节，不代表图形会话已经正常�
 - 原生部署升级前备份服务端配置、客户端目录、证书及完整 SQLite 数据目录。
 - Agent 升级只替换程序，保留配置、身份和端口状态目录。
 - 不要在服务运行时只复制 SQLite 主文件作为备份。
+
+### 10.1 从版本状态检查和下载
+
+Server 和 Agent 顶栏的「版本状态」展示当前运行版本。确认本机有新版或正在处理本机更新包时，顶栏下方会显示更新横幅。服务端预缓存其他平台的发行资产时，查看「发行资产与升级工具」中的独立状态。
+
+Server 默认检查公开仓库 `LazyWorkshopCreate/RelayLink`。在 `server.json` 的 `update` 段可切换 `repository`、`channel` 和 `agentTargetPolicy`，或设置 `"enabled": false` 停止外联。默认 `auto` 让正式版跟踪稳定发行，预发布与开发构建跟踪包含预发布的发行。默认 `matchServer` 推荐与当前 Server 对齐的 Agent 版本。多服部署先升级落后的 Server，再统一升级 Agent。Server 缓存默认位于审计数据库同级的 `updates/`，管理员可下载或取消当前订阅，已缓存资产可另存到浏览器下载目录。
+
+Agent 通过已配置的控制端口接收版本状态，并通过对应数据端口下载。Agent 的 `update.enabled` 默认开启，`downloadDirectory` 默认是配置目录下的 `updates/`。明文来源需要输入 `CONNECT_WITHOUT_TLS`，且声明的仓库须匹配 `agent.json` 的 `update.trustedRepository`（默认 `LazyWorkshopCreate/RelayLink`）。使用该包前，按本机设置的发行页独立核对 `SHA256SUMS`。Unix 更新目录权限为 `0700`，Windows 更新目录允许服务账号、SYSTEM 和 Administrators 访问。两端 `--check-config` 只检查更新目录与祖先权限。已有目录权限保持原值。未显式指定更新目录而默认路径与安装树重叠时，原业务继续启动，版本状态显示存储诊断。
+
+校验完成后，把仪表盘生成的命令交给管理员在维护窗口执行。原生部署先在管理员独占目录暂存文件，再对暂存副本复核 SHA-256。备份配置和状态，Server 停服后备份完整 SQLite（含存在的 `-wal` / `-shm` 文件）。根据安装形态替换文件或运行安装器，完成配置检查后启动服务并确认版本、在线状态和业务链路。Docker 在宿主机保留挂载、UID/GID 与原 Compose 参数后重建。使用 `-Upgrade` 强制校验现有配置，沿用 `RELAYLINK_DOCKER_ROOT`，并按原部署附加 `-ComposeFiles`、`-ProjectName`、`-EnvFile`。Windows 与 macOS 的签名限制见各平台部署说明。
+
+无头查询可对本机 `GET /api/v2/updates/status` 取状态。写入前从同一回环地址 `GET /api/v2/admin/session` 获取 Cookie 和 `csrfToken`。随后携带 Cookie、`X-RelayLink-CSRF` 和 `Origin: http://127.0.0.1:<port>`，向 `/api/v2/admin/updates/check` 或 `/api/v2/admin/updates/download` 发送 POST。下载请求体可用 `{}`，明文源须提交 `{"confirmInsecureTransport":"CONNECT_WITHOUT_TLS"}`。对下载路径发送 DELETE 可取消。已校验的本机文件可通过 `/api/v2/updates/files/{version}/{assetName}` 流式读取。详情见 [更新接口设计](../design/update-notification-and-distribution.md#7-http-api-与无头调用契约)。

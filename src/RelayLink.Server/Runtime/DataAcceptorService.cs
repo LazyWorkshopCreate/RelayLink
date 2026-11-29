@@ -11,8 +11,14 @@ public sealed class DataAcceptorService(
     ServerRuntime runtime,
     PendingConnectionRegistry pendingConnections,
     PeerRelayRegistry peerRelays,
-    ILogger<DataAcceptorService> logger) : BackgroundService
+    ILogger<DataAcceptorService> logger,
+    UpdateDownloadRegistry? downloads = null,
+    UpdateCheckService? updates = null,
+    RelayLink.Server.Configuration.UpdateConfiguration? updateSettings = null) : BackgroundService
 {
+    private const int UpdateBufferSize = 65536;
+    private readonly TokenBucketRateLimiter? updateLimiter = updateSettings is { MaxDownloadBytesPerSecond: > 0 }
+        ? new(updateSettings.MaxDownloadBytesPerSecond, UpdateBufferSize) : null;
     private readonly SemaphoreSlim unauthenticatedLimit = new(runtime.Configuration.Server.Limits.MaxUnauthenticatedConnections);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -45,6 +51,7 @@ public sealed class DataAcceptorService(
             if (!acquired) return;
 
         var released = false;
+        UpdateDownloadRegistry.Lease? update = null;
         try
         {
             TcpKeepAlive.Enable(client.Client);
@@ -77,6 +84,17 @@ public sealed class DataAcceptorService(
                         }
                         boundPending = pending;
                     }
+                    else if (first?.Type == FrameType.BindUpdateDownload && reader.ProtocolVersion == 5 && downloads is not null)
+                    {
+                        update = downloads.TryClaim(JsonProtocolSerializer.Deserialize<BindUpdateDownloadMessage>(first.Payload.Span));
+                        if (update is null)
+                        {
+                            await TryRejectAsync(writer, deadline.Token);
+                            return;
+                        }
+                        await writer.WriteAsync(new Frame(FrameType.UpdateDownloadAccepted, JsonProtocolSerializer.Serialize(
+                            new UpdateDownloadAcceptedMessage(update.Grant.RequestId, update.Grant.FileSize))), deadline.Token);
+                    }
                     else if (first?.Type == FrameType.PeerBindData)
                     {
                         var bind = JsonProtocolSerializer.Deserialize<PeerBindDataMessage>(first.Payload.Span);
@@ -96,7 +114,8 @@ public sealed class DataAcceptorService(
 
                 unauthenticatedLimit.Release();
                 released = true;
-                if (boundPending is not null) await boundPending.WaitForCompletionAsync();
+                if (update is not null) await SendUpdateAsync(client, stream, update, stoppingToken);
+                else if (boundPending is not null) await boundPending.WaitForCompletionAsync();
                 else if (boundRelay is not null) await boundRelay.WaitForCompletionAsync();
                 return;
             }
@@ -108,6 +127,7 @@ public sealed class DataAcceptorService(
         }
         finally
         {
+            update?.Dispose();
             if (!released) unauthenticatedLimit.Release();
         }
         }
@@ -115,6 +135,37 @@ public sealed class DataAcceptorService(
         {
             if (!acquired) client.Dispose();
         }
+    }
+
+    private async Task SendUpdateAsync(TcpClient client, NetworkStream stream, UpdateDownloadRegistry.Lease lease, CancellationToken stoppingToken)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lease.Session.LifetimeToken);
+        var cancellationToken = lifetime.Token;
+        var buffer = new byte[UpdateBufferSize];
+        var remaining = lease.Grant.FileSize;
+        while (remaining > 0)
+        {
+            var count = await lease.File.Stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(remaining, buffer.Length)), cancellationToken);
+            if (count == 0)
+            {
+                if (updates is not null) updates.ForgetCorruptAsset(lease);
+                throw new IOException("Cached asset was truncated.");
+            }
+            remaining -= count;
+            if (updateLimiter is not null) await updateLimiter.WaitAsync(count, cancellationToken);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            await stream.WriteAsync(buffer.AsMemory(0, count), timeout.Token);
+        }
+        await stream.FlushAsync(cancellationToken);
+        client.Client.Shutdown(SocketShutdown.Send);
+        lease.Dispose();
+        if (updates is not null)
+            await updates.TryAuditAsync(new AuditEvent("update_agent_download_sent", "success")
+            {
+                ClientId = lease.Session.ClientId, SessionId = lease.Session.SessionId, TargetVersion = lease.Grant.Version,
+                AssetName = lease.Grant.AssetName, BytesToCaller = lease.Grant.FileSize
+            }, cancellationToken);
     }
 
     private static async Task TryRejectAsync(FrameWriter writer, CancellationToken cancellationToken)

@@ -331,10 +331,9 @@ public static class AutomationEndpoints
                 return AutomationJson.Error(denial.Code, denial.Message, AutomationJson.StatusFor(denial.Code), AutomationJson.IsRetryable(denial.Code), details: denial.Details);
 
             await tokens.TryAuditReadAsync(denial.Authorized.Grant, context.Request.Method, context.Request.Path.Value ?? "/", null, context.RequestAborted);
-            var assembly = typeof(AutomationEndpoints).Assembly;
             return AutomationJson.Ok(new
             {
-                serverVersion = assembly.GetName().Version?.ToString() ?? "unknown",
+                serverVersion = RelayLink.Protocol.RelayLinkVersion.CurrentSemVer,
                 apiVersions = new[] { AutomationJson.SupportedApiVersion },
                 automationInstanceId = denial.Authorized.InstanceId
             });

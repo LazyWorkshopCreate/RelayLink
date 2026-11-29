@@ -88,6 +88,7 @@ public sealed class AutomationEndpointTests : IAsyncLifetime
         File.WriteAllText(serverPath, $$"""
             {
               "schemaVersion": 1,
+              "update": { "enabled": false },
               "tunnel": {
                 "listenAddress": "127.0.0.1", "port": {{tunnelPort}}, "dataPort": {{dataPort}}, "tlsEnabled": false,
                 "certificatePemPath": "", "privateKeyPemPath": "",
@@ -197,6 +198,20 @@ public sealed class AutomationEndpointTests : IAsyncLifetime
         // 未启用时该端口根本没有监听：调用必须失败，而不是返回 404 页面。
         await Assert.ThrowsAnyAsync<HttpRequestException>(async () =>
             await client.GetAsync("/api/v1/automation/info"));
+    }
+
+    [Fact]
+    public async Task AutomationVersionReportsTheRuntimeInformationalVersion()
+    {
+        await StartServerAsync();
+        using var client = CreateAutomationClient();
+        var (token, device) = await CompletePairingAsync(client, ["server.read"]);
+        using var response = await SendAsync(client, HttpMethod.Get, "/api/v1/automation/version", device, token);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+        using var dashboard = new HttpClient();
+        var updateStatus = await dashboard.GetFromJsonAsync<JsonElement>($"http://127.0.0.1:{dashboardPort}/api/v1/updates/status");
+        Assert.Equal(updateStatus.GetProperty("currentVersion").GetString(), result.GetProperty("data").GetProperty("serverVersion").GetString());
     }
 
     [Fact]

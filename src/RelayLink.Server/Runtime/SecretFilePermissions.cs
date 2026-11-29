@@ -104,12 +104,12 @@ internal static class SecretFilePermissions
         }
     }
 
-    public static IReadOnlyList<string> FindLoose(IEnumerable<string> paths)
+    public static IReadOnlyList<string> FindLoose(IEnumerable<string> paths, bool checkOnly = false)
     {
         var loose = new List<string>();
         foreach (var path in paths.Distinct(StringComparer.Ordinal))
         {
-            if (IsLoose(path)) loose.Add(path);
+            if (IsLoose(path, checkOnly)) loose.Add(path);
         }
 
         return loose;
@@ -278,12 +278,12 @@ internal static class SecretFilePermissions
     [SupportedOSPlatform("windows")]
     private static void CreatePrivateWindowsDirectory(string path)
     {
-        var user = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("Current Windows identity has no SID.");
         var security = new DirectorySecurity();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
-        Directory.CreateDirectory(path);
-        new DirectoryInfo(path).SetAccessControl(security);
+        foreach (var sid in PrivateWindowsAccounts())
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+        new DirectoryInfo(path).Create(security);
     }
 
     private static InvalidOperationException Refusal(string requested, string resolved, string reason) =>
@@ -300,7 +300,7 @@ internal static class SecretFilePermissions
         RestrictWindows(path);
     }
 
-    private static bool IsLoose(string path)
+    private static bool IsLoose(string path, bool checkOnly = false)
     {
         if (!OperatingSystem.IsWindows())
         {
@@ -309,7 +309,7 @@ internal static class SecretFilePermissions
         }
 
         if (!File.Exists(path) && !Directory.Exists(path)) return false;
-        return WindowsAllowsBroadRead(path);
+        return WindowsAllowsBroadRead(path, checkOnly);
     }
 
     private static FileStream CreatePrivate(string path)
@@ -327,40 +327,71 @@ internal static class SecretFilePermissions
     [SupportedOSPlatform("windows")]
     private static FileStream CreatePrivateWindows(string path)
     {
-        var user = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("Current Windows identity has no SID.");
-        var security = new FileSecurity();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow));
+        var security = PrivateWindowsFileSecurity();
         return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.FullControl, FileShare.None, 4096, FileOptions.None, security);
     }
 
     [SupportedOSPlatform("windows")]
     private static void RestrictWindows(string path)
     {
-        var user = WindowsIdentity.GetCurrent().User ?? throw new UnauthorizedAccessException("Current Windows identity has no SID.");
-        var security = new FileSecurity();
-        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
-        security.AddAccessRule(new FileSystemAccessRule(user, FileSystemRights.Read | FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.ChangePermissions, AccessControlType.Allow));
-        new FileInfo(path).SetAccessControl(security);
+        new FileInfo(path).SetAccessControl(PrivateWindowsFileSecurity());
     }
 
     [SupportedOSPlatform("windows")]
-    private static bool WindowsAllowsBroadRead(string path)
+    private static FileSecurity PrivateWindowsFileSecurity()
+    {
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        foreach (var sid in PrivateWindowsAccounts())
+            security.AddAccessRule(new FileSystemAccessRule(sid, FileSystemRights.FullControl, AccessControlType.Allow));
+        return security;
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static IReadOnlyList<SecurityIdentifier> PrivateWindowsAccounts()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var user = identity.User ?? throw new UnauthorizedAccessException("Current Windows identity has no SID.");
+        return new[] { user, new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null) }.Distinct().ToArray();
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static bool WindowsAllowsBroadRead(string path, bool checkOnly)
     {
         AuthorizationRuleCollection rules;
+        SecurityIdentifier? service = null;
+        using var identity = WindowsIdentity.GetCurrent();
         try
         {
             FileSystemSecurity security = Directory.Exists(path) && !File.Exists(path)
                 ? new DirectoryInfo(path).GetAccessControl()
                 : new FileInfo(path).GetAccessControl();
             rules = security.GetAccessRules(includeExplicit: true, includeInherited: true, typeof(SecurityIdentifier));
+            if (checkOnly && new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+            {
+                if (security.AreAccessRulesProtected)
+                    service = RelayLink.Protocol.UpdateFilePermissions.FindWindowsServiceAccount(security, allowTrustedInstaller: security is DirectorySecurity);
+                else
+                {
+                    // SQLite can create inherited WAL/SHM files in the protected service-owned directory.
+                    for (var parent = Path.GetDirectoryName(path); parent is not null; parent = Path.GetDirectoryName(parent))
+                    {
+                        var ancestor = new DirectoryInfo(parent).GetAccessControl();
+                        if (!ancestor.AreAccessRulesProtected) continue;
+                        service = RelayLink.Protocol.UpdateFilePermissions.FindWindowsServiceAccount(ancestor, allowTrustedInstaller: true);
+                        break;
+                    }
+                }
+            }
         }
         catch (UnauthorizedAccessException)
         {
             return false;
         }
 
-        var current = WindowsIdentity.GetCurrent().User;
+        catch (IOException) { return true; }
+        var current = identity.User;
         var directory = Directory.Exists(path) && !File.Exists(path);
         foreach (FileSystemAccessRule rule in rules)
         {
@@ -368,7 +399,7 @@ internal static class SecretFilePermissions
             // Read also includes attribute and DACL metadata. Only content access
             // (ReadData, the same bit as ListDirectory) means the secret is readable.
             if ((rule.FileSystemRights & FileSystemRights.ReadData) == 0) continue;
-            if (rule.IdentityReference is not SecurityIdentifier sid || IsServiceOrAdministrator(sid, current)) continue;
+            if (rule.IdentityReference is not SecurityIdentifier sid || sid == service || IsServiceOrAdministrator(sid, current)) continue;
             var inheritOnly = (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0;
             var appliesToChildren = rule.InheritanceFlags != InheritanceFlags.None;
             if (inheritOnly && !(directory && appliesToChildren)) continue;
@@ -387,6 +418,5 @@ internal static class SecretFilePermissions
     [SupportedOSPlatform("windows")]
     private static bool IsServiceOrAdministrator(SecurityIdentifier sid, SecurityIdentifier? current) =>
         (current is not null && sid == current)
-        || sid.IsWellKnown(WellKnownSidType.LocalSystemSid)
-        || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+        || RelayLink.Protocol.UpdateFilePermissions.IsWindowsPrivilegedAccount(sid);
 }

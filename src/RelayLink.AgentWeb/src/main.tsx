@@ -6,7 +6,6 @@ import {
     Check,
     CircleAlert,
     Cloud,
-    Copy,
     LockKeyhole,
     Plus,
     Power,
@@ -18,8 +17,10 @@ import {
     Upload,
     X,
 } from "lucide-react";
-import { mappingPresence, mappingTools } from "./mapping-tools";
+import { mappingPresence } from "./mapping-tools";
+import { MappingAddress } from "./MappingAddress";
 import "./styles.css";
+import { useAgentUpdates } from "./Updates";
 
 type Channel = {
     channelId: string;
@@ -98,133 +99,6 @@ function mappingStatusLabel(
     return "● 离线";
 }
 
-function CopyEndpointButton({
-    value,
-    label,
-}: {
-    value: string;
-    label?: string;
-}) {
-    const [copied, setCopied] = useState(false);
-    return (
-        <button
-            type="button"
-            className={`copy-button${copied ? " copied" : ""}${label ? " with-label" : ""}`}
-            aria-label={copied ? `已复制 ${value}` : (label ?? `复制 ${value}`)}
-            title={copied ? "已复制" : (label ?? "复制访问地址")}
-            onClick={() => {
-                const write = navigator.clipboard?.writeText(value);
-                if (!write) return;
-                void write.then(
-                    () => {
-                        setCopied(true);
-                        window.setTimeout(() => setCopied(false), 1500);
-                    },
-                    () => undefined,
-                );
-            }}
-        >
-            {copied ? <Check size={13} /> : <Copy size={13} />}
-            {label && (copied ? "已复制" : label)}
-        </button>
-    );
-}
-
-function downloadRdpFile(contents: string) {
-    const url = URL.createObjectURL(
-        new Blob([contents], { type: "application/x-rdp" }),
-    );
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "RelayLink.rdp";
-    document.body.append(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function MappingAddress({
-    mapping,
-    serverOnline,
-    supportsRdp,
-}: {
-    mapping: Mapping;
-    serverOnline: boolean;
-    supportsRdp: boolean;
-}) {
-    const { localAddress } = mapping;
-    if (!localAddress || !serverOnline || !mapping.enabled)
-        return <span className="agent-unavailable">—</span>;
-    const tools = mappingTools(mapping, supportsRdp);
-    const webUrl = tools?.kind === "web" ? tools.url : null;
-    if (mapping.applicationProtocol === "http" && !webUrl)
-        return <span className="agent-unavailable">—</span>;
-    const rdpFile = tools?.kind === "raw" ? tools.rdpFile : null;
-    return (
-        <div className="address-line">
-            <code>
-                {webUrl ? (
-                    <a
-                        className="agent-tool-link"
-                        href={webUrl}
-                        rel="noopener noreferrer"
-                        target="_blank"
-                    >
-                        {webUrl}
-                    </a>
-                ) : (
-                    `${(mapping.transportProtocol ?? "tcp").toUpperCase()} ${localAddress}`
-                )}
-            </code>
-            <CopyEndpointButton value={webUrl ?? localAddress} />
-            {mapping.transportProtocol === "udp" && (
-                <small>单播 UDP，请用 UDP 客户端连接</small>
-            )}
-            {tools?.kind === "raw" && (
-                <details className="agent-tool-actions">
-                    <summary aria-label={`${mapping.mappingId} 的连接方式`}>
-                        连接方式
-                    </summary>
-                    <div className="agent-tool-links">
-                        <a className="agent-tool-link" href={tools.sshUrl}>
-                            SSH
-                        </a>
-                        <CopyEndpointButton
-                            value={tools.sshCommand}
-                            label="复制 SSH 命令"
-                        />
-                        <a
-                            className="agent-tool-link"
-                            href={`http://${tools.address}`}
-                            rel="noopener noreferrer"
-                            target="_blank"
-                        >
-                            HTTP
-                        </a>
-                        <a
-                            className="agent-tool-link"
-                            href={`https://${tools.address}`}
-                            rel="noopener noreferrer"
-                            target="_blank"
-                        >
-                            HTTPS
-                        </a>
-                        {rdpFile && (
-                            <button
-                                type="button"
-                                className="agent-tool-link"
-                                onClick={() => downloadRdpFile(rdpFile)}
-                            >
-                                下载 .rdp
-                            </button>
-                        )}
-                    </div>
-                </details>
-            )}
-        </div>
-    );
-}
-
 const profileErrors: Record<string, string> = {
     "Protected state already exists for this profileId; confirm it belongs to the same server identity.":
         "本机已有该连接项的受保护状态。请核对服务端身份后勾选沿用旧状态。",
@@ -268,9 +142,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         const body = await response.json().catch(() => ({}));
         throw new HttpError(
             response.status,
-            profileErrors[body.message || body.detail] ??
+            profileErrors[body.message || body.detail || body.error] ??
                 (body.message ||
                     body.detail ||
+                    body.error ||
                     `请求失败（HTTP ${response.status}）`),
         );
     }
@@ -281,7 +156,6 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 function App() {
     const [servers, setServers] = useState<AgentServer[]>([]);
-    const [supportsRdp, setSupportsRdp] = useState(false);
     const [session, setSession] = useState<Session | null>(null);
     const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
     const [error, setError] = useState("");
@@ -341,14 +215,27 @@ function App() {
         [loadSession],
     );
 
+    const updates = useAgentUpdates(
+        session?.csrfToken,
+        async (path, method, body) => {
+            const activeSession = session ?? (await loadSession());
+            if (!activeSession) throw new Error("无法取得本机管理会话。");
+            await withFreshSessionRetry(activeSession, (target) =>
+                request(path, {
+                    method,
+                    headers: writeHeaders(target.csrfToken),
+                    body: body ? JSON.stringify(body) : undefined,
+                }),
+            );
+        },
+    );
+
     const refresh = useCallback(async () => {
         try {
             const status = await request<{
                 servers: AgentServer[];
-                supportsRdpLaunch?: boolean;
             }>("/api/v2/status");
             setServers(status.servers);
-            setSupportsRdp(status.supportsRdpLaunch === true);
             setLastRefresh(new Date());
             if (refreshErrorRef.current) {
                 refreshErrorRef.current = false;
@@ -633,6 +520,7 @@ function App() {
                     </span>
                 </div>
                 <div className="top-actions">
+                    {updates.entry}
                     <span className="live-label">
                         <span className={`live-dot${error ? " stale" : ""}`} />
                         本机监控
@@ -642,6 +530,8 @@ function App() {
                     </span>
                 </div>
             </header>
+            {updates.banner}
+            {updates.dialog}
             <main className="main">
                 <section className="page-intro">
                     <div>
@@ -1042,9 +932,6 @@ function App() {
                                                                             }
                                                                             serverOnline={
                                                                                 serverOnline
-                                                                            }
-                                                                            supportsRdp={
-                                                                                supportsRdp
                                                                             }
                                                                         />
                                                                     </td>

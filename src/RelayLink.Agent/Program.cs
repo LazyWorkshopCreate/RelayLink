@@ -8,7 +8,7 @@ using var logger = parsed.CheckOnly || parsed.ShowE2eFingerprint ? null : AgentF
 AgentProcessConfiguration configuration;
 try
 {
-    configuration = AgentProcessConfigurationLoader.Load(parsed.ConfigurationPath);
+    configuration = AgentProcessConfigurationLoader.Load(parsed.ConfigurationPath, parsed.CheckOnly);
 }
 catch (AgentConfigurationException exception)
 {
@@ -53,6 +53,8 @@ try
     builder.Services.AddSingleton(configuration);
     builder.Services.AddSingleton(new AgentConfigurationPath(parsed.ConfigurationPath));
     builder.Services.AddSingleton<AgentLocalWriteSession>();
+    builder.Services.AddSingleton<AgentUpdateCoordinator>();
+    builder.Services.AddHostedService(provider => provider.GetRequiredService<AgentUpdateCoordinator>());
     builder.Services.AddSingleton<AgentProcessRuntime>();
     builder.Services.AddHostedService(provider => provider.GetRequiredService<AgentProcessRuntime>());
     builder.Services.AddHostedService<AgentLocalDashboard>();
