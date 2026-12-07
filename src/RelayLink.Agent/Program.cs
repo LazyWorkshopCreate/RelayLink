@@ -31,12 +31,7 @@ if (parsed.ShowE2eFingerprint)
     }
     var server = AgentProcessConfigurationLoader.CreateRuntimeConfiguration(configuration, configuration.Servers[0], parsed.ConfigurationPath);
     var stateDirectory = Path.GetDirectoryName(server.E2eIdentityPath)!;
-    Directory.CreateDirectory(stateDirectory);
-    if (!OperatingSystem.IsWindows())
-    {
-        File.SetUnixFileMode(Path.GetDirectoryName(stateDirectory)!, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        File.SetUnixFileMode(stateDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-    }
+    AgentSecretFiles.CreateProfileStateDirectory(stateDirectory);
     using var identity = AgentIdentity.LoadOrCreate(server.E2eIdentityPath, server.ClientId);
     Console.WriteLine(identity.Fingerprint);
     return 0;

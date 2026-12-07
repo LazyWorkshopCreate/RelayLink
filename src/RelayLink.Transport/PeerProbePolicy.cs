@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using RelayLink.Protocol;
@@ -62,6 +61,15 @@ public sealed class PeerProbePolicy
         IPNetwork.Parse("2001:db8::/32")
     ];
 
+    private static readonly IPNetwork[] DisallowedIpv6Cidrs =
+    [
+        IPNetwork.Parse("64:ff9b::/96"),
+        IPNetwork.Parse("64:ff9b:1::/48"),
+        IPNetwork.Parse("2002::/16"),
+        IPNetwork.Parse("2001::/32"),
+        IPNetwork.Parse("100::/64")
+    ];
+
     private readonly IReadOnlyList<IPNetwork> allowedPrivateCidrs;
     private readonly IReadOnlyList<ProbePortRange> allowedPortRanges;
     private readonly IReadOnlySet<IPEndPoint> excludedEndPoints;
@@ -91,7 +99,7 @@ public sealed class PeerProbePolicy
                     ranges.Add(parsed);
             }
         }
-        if (ranges.Count == 0)
+        if (allowedPortRanges is null)
             ranges.Add(new ProbePortRange(1024, 65535));
         this.allowedPortRanges = ranges;
 
@@ -147,6 +155,7 @@ public sealed class PeerProbePolicy
 
     public static bool IsAlwaysDenied(IPAddress normalized)
     {
+        normalized = NormalizeIp(normalized);
         if (normalized.Equals(IPAddress.Any) || normalized.Equals(IPAddress.IPv6Any) ||
             normalized.Equals(IPAddress.Broadcast) || IPAddress.IsLoopback(normalized))
             return true;
@@ -160,11 +169,13 @@ public sealed class PeerProbePolicy
             return false;
         }
 
-        return normalized.IsIPv6LinkLocal || normalized.IsIPv6Multicast || normalized.IsIPv6SiteLocal;
+        return normalized.ScopeId != 0 || normalized.IsIPv6LinkLocal || normalized.IsIPv6Multicast ||
+            normalized.IsIPv6SiteLocal || DisallowedIpv6Cidrs.Any(cidr => cidr.Contains(normalized));
     }
 
     public static bool IsPrivateOrInternal(IPAddress normalized)
     {
+        normalized = NormalizeIp(normalized);
         if (IsAlwaysDenied(normalized)) return true;
         foreach (var cidr in PrivateAndSpecialCidrs)
         {
@@ -180,28 +191,33 @@ public sealed class PeerProbePolicy
         IEnumerable<IPEndPoint>? excludedEndPoints)
     {
         var serverCidrs = serverPolicy?.AllowedCidrs ?? [];
-        IReadOnlyList<string> effectiveCidrs;
-        if (agentAllowedCidrs is { } overrides && overrides.Any())
-        {
-            // Intersection when both server and agent specify CIDRs.
-            var agentList = overrides.Select(c => IPNetwork.TryParse(c, out var n) ? NormalizeNetwork(n) : default)
-                .Where(n => n.PrefixLength > 0).ToArray();
-            var serverList = serverCidrs.Select(c => IPNetwork.TryParse(c, out var n) ? NormalizeNetwork(n) : default)
-                .Where(n => n.PrefixLength > 0).ToArray();
-            effectiveCidrs = serverList.Length == 0
-                ? []
-                : serverList.Where(sc => agentList.Any(ac => ac.Contains(sc.BaseAddress))).Select(n => n.ToString()).ToArray();
-        }
-        else
-        {
-            effectiveCidrs = serverCidrs;
-        }
-
-        var portRanges = serverPolicy?.AllowedPortRanges is { Count: > 0 } sr
-            ? sr
-            : (agentAllowedPortRanges?.ToArray() ?? []);
-        return new PeerProbePolicy(effectiveCidrs, portRanges, excludedEndPoints);
+        var serverPorts = serverPolicy?.AllowedPortRanges is { Count: > 0 } configuredPorts
+            ? configuredPorts : ["1024-65535"];
+        var effectiveCidrs = agentAllowedCidrs is null ? serverCidrs :
+            (from server in ParseNetworks(serverCidrs)
+             from local in ParseNetworks(agentAllowedCidrs)
+             where server.BaseAddress.AddressFamily == local.BaseAddress.AddressFamily
+             let narrower = server.PrefixLength >= local.PrefixLength ? server : local
+             let wider = server.PrefixLength >= local.PrefixLength ? local : server
+             where wider.Contains(narrower.BaseAddress)
+             select narrower.ToString()).Distinct().ToArray();
+        var effectivePorts = agentAllowedPortRanges is null ? serverPorts :
+            (from server in ParsePorts(serverPorts)
+             from local in ParsePorts(agentAllowedPortRanges)
+             let start = Math.Max(server.Start, local.Start)
+             let end = Math.Min(server.End, local.End)
+             where start <= end
+             select $"{start}-{end}").Distinct().ToArray();
+        return new PeerProbePolicy(effectiveCidrs, effectivePorts, excludedEndPoints);
     }
+
+    private static IPNetwork[] ParseNetworks(IEnumerable<string> values) =>
+        values.Select(value => IPNetwork.TryParse(value, out var network) ? (IPNetwork?)NormalizeNetwork(network) : null)
+            .OfType<IPNetwork>().ToArray();
+
+    private static ProbePortRange[] ParsePorts(IEnumerable<string> values) =>
+        values.Select(value => ProbePortRange.TryParse(value, out var range) ? (ProbePortRange?)range : null)
+            .OfType<ProbePortRange>().ToArray();
 
     private static IPNetwork NormalizeNetwork(IPNetwork network)
     {
@@ -215,90 +231,138 @@ public sealed class PeerProbePolicy
 /// <summary>
 /// Cross-session rate and concurrency budget limiter per peer identity and normalized destination IP.
 /// </summary>
-public sealed class PeerProbeBudgetTracker(
-    int maxProbesPerMinutePerPeer,
-    int maxConcurrentProbesPerPeer,
-    int maxProbesPerMinutePerDestIp,
-    int maxConcurrentProbesPerDestIp,
-    Func<long>? clockMs = null)
+public sealed class PeerProbeBudgetTracker
 {
     private sealed class Bucket
     {
-        public readonly object Gate = new();
-        public readonly Queue<long> TimestampsMs = new();
+        public readonly Queue<long> Timestamps = new();
         public int Concurrent;
     }
 
-    private readonly ConcurrentDictionary<string, Bucket> peerBuckets = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, Bucket> destIpBuckets = new(StringComparer.Ordinal);
-    private readonly Func<long> nowMs = clockMs ?? (() => Environment.TickCount64);
+    private const int MaxTrackedDestinations = 4096;
+    private readonly object gate = new();
+    private readonly Dictionary<string, Bucket> peerBuckets = new(StringComparer.Ordinal);
+    private readonly Dictionary<IPAddress, Bucket> destIpBuckets = [];
+    private readonly Func<long> nowMs;
+    private int peerRate;
+    private int peerConcurrent;
+    private int destRate;
+    private int destConcurrent;
+    private long nextSweep;
+
+    public PeerProbeBudgetTracker(int maxProbesPerMinutePerPeer, int maxConcurrentProbesPerPeer,
+        int maxProbesPerMinutePerDestIp, int maxConcurrentProbesPerDestIp, Func<long>? clockMs = null)
+    {
+        nowMs = clockMs ?? (() => Environment.TickCount64);
+        UpdateLimits(maxProbesPerMinutePerPeer, maxConcurrentProbesPerPeer,
+            maxProbesPerMinutePerDestIp, maxConcurrentProbesPerDestIp);
+    }
+
+    public void UpdateLimits(int perPeer, int concurrentPerPeer, int perDestination, int concurrentPerDestination)
+    {
+        lock (gate)
+        {
+            (peerRate, peerConcurrent, destRate, destConcurrent) = (perPeer, concurrentPerPeer, perDestination, concurrentPerDestination);
+        }
+    }
 
     public bool TryReserve(string peerIdentity, IPAddress destinationIp, out IDisposable? lease, out string? rejectionReason)
     {
         lease = null;
-        rejectionReason = null;
-        var normalizedIp = PeerProbePolicy.NormalizeIp(destinationIp).ToString();
-        var peerBucket = peerBuckets.GetOrAdd(peerIdentity, _ => new Bucket());
-        var destBucket = destIpBuckets.GetOrAdd(normalizedIp, _ => new Bucket());
-        var now = nowMs();
-
-        if (!TryAcquire(peerBucket, now, maxProbesPerMinutePerPeer, maxConcurrentProbesPerPeer, out var peerReason))
+        lock (gate)
         {
-            rejectionReason = "peer_probe_budget_" + peerReason;
-            return false;
-        }
-
-        if (!TryAcquire(destBucket, now, maxProbesPerMinutePerDestIp, maxConcurrentProbesPerDestIp, out var destReason))
-        {
-            ReleaseConcurrent(peerBucket);
-            rejectionReason = "dest_ip_probe_budget_" + destReason;
-            return false;
-        }
-
-        lease = new Lease(peerBucket, destBucket);
-        return true;
-    }
-
-    private static bool TryAcquire(Bucket bucket, long nowMs, int perMinuteLimit, int concurrentLimit, out string reason)
-    {
-        lock (bucket.Gate)
-        {
-            while (bucket.TimestampsMs.Count > 0 && nowMs - bucket.TimestampsMs.Peek() >= 60_000)
-                bucket.TimestampsMs.Dequeue();
-
-            if (bucket.Concurrent >= concurrentLimit)
+            var now = nowMs();
+            if (now >= nextSweep)
             {
-                reason = "concurrency_exceeded";
+                Sweep(peerBuckets, now);
+                Sweep(destIpBuckets, now);
+                nextSweep = now + 5_000;
+            }
+
+            if (!peerBuckets.TryGetValue(peerIdentity, out var peer))
+                peerBuckets.Add(peerIdentity, peer = new Bucket());
+            if (Rejection(peer, now, peerRate, peerConcurrent) is { } peerReason)
+            {
+                rejectionReason = "peer_probe_budget_" + peerReason;
                 return false;
             }
-            if (bucket.TimestampsMs.Count >= perMinuteLimit)
+
+            var ip = PeerProbePolicy.NormalizeIp(destinationIp);
+            if (!destIpBuckets.TryGetValue(ip, out var destination))
             {
-                reason = "rate_exceeded";
+                if (destIpBuckets.Count >= MaxTrackedDestinations)
+                {
+                    rejectionReason = "dest_ip_probe_budget_capacity_exceeded";
+                    return false;
+                }
+                destIpBuckets.Add(ip, destination = new Bucket());
+            }
+            if (Rejection(destination, now, destRate, destConcurrent) is { } destReason)
+            {
+                rejectionReason = "dest_ip_probe_budget_" + destReason;
                 return false;
             }
-            bucket.TimestampsMs.Enqueue(nowMs);
-            bucket.Concurrent++;
-            reason = string.Empty;
+
+            peer.Timestamps.Enqueue(now);
+            destination.Timestamps.Enqueue(now);
+            peer.Concurrent++;
+            destination.Concurrent++;
+            lease = new Lease(gate, peer, destination);
+            rejectionReason = null;
             return true;
         }
     }
 
-    private static void ReleaseConcurrent(Bucket bucket)
+    internal bool TryChargeSend(string peerIdentity, IPAddress destinationIp)
     {
-        lock (bucket.Gate)
+        lock (gate)
         {
-            if (bucket.Concurrent > 0) bucket.Concurrent--;
+            if (!peerBuckets.TryGetValue(peerIdentity, out var peer) ||
+                !destIpBuckets.TryGetValue(PeerProbePolicy.NormalizeIp(destinationIp), out var destination))
+                return false;
+            var now = nowMs();
+            Trim(peer, now);
+            Trim(destination, now);
+            if (peer.Timestamps.Count >= peerRate || destination.Timestamps.Count >= destRate) return false;
+            peer.Timestamps.Enqueue(now);
+            destination.Timestamps.Enqueue(now);
+            return true;
         }
     }
 
-    private sealed class Lease(Bucket peerBucket, Bucket destBucket) : IDisposable
+    private static string? Rejection(Bucket bucket, long now, int rate, int concurrency)
+    {
+        Trim(bucket, now);
+        return bucket.Concurrent >= concurrency ? "concurrency_exceeded" :
+            bucket.Timestamps.Count >= rate ? "rate_exceeded" : null;
+    }
+
+    private static void Sweep<TKey>(Dictionary<TKey, Bucket> buckets, long now) where TKey : notnull
+    {
+        foreach (var (key, bucket) in buckets)
+        {
+            Trim(bucket, now);
+            if (bucket.Concurrent == 0 && bucket.Timestamps.Count == 0) buckets.Remove(key);
+        }
+    }
+
+    private static void Trim(Bucket bucket, long now)
+    {
+        while (bucket.Timestamps.TryPeek(out var timestamp) && now - timestamp >= 60_000)
+            bucket.Timestamps.Dequeue();
+    }
+
+    private sealed class Lease(object gate, Bucket peer, Bucket destination) : IDisposable
     {
         private int disposed;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0) return;
-            ReleaseConcurrent(peerBucket);
-            ReleaseConcurrent(destBucket);
+            lock (gate)
+            {
+                peer.Concurrent--;
+                destination.Concurrent--;
+            }
         }
     }
 }

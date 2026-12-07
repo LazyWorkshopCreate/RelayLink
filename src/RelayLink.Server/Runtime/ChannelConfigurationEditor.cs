@@ -43,7 +43,50 @@ public sealed class ChannelConfigurationEditor(
         return (channel ?? throw new ChannelUpdateException("Channel update did not produce a channel."), push);
     }
 
-    public async Task<(ChannelConfiguration Channel, AgentPushReport Push)> CreateAsync(string clientId, ChannelCreateRequest request, CancellationToken cancellationToken)
+    internal Task SetChannelEncryptionAsync(string clientId, string channelId, bool enabled, CancellationToken cancellationToken, Action? onCommitted = null) =>
+        ChangeAsync(clientId, (client, current) =>
+        {
+            var existing = client.Channels.SingleOrDefault(channel => channel.ChannelId == channelId)
+                ?? throw new ChannelUpdateException("Channel was not found.");
+            if (current.Server.Automation is { Enabled: true } automation && automation.Port == existing.TargetPort &&
+                ConfigurationLoader.IsLoopbackOrUnspecifiedHost(existing.TargetHost))
+                throw new ChannelUpdateException("目标是当前自动化接入通道，请在管理页面修改。");
+            if (!enabled && (!existing.AuthorizedClientsOnly || existing.ApplicationProtocol == "http"))
+                throw new ChannelUpdateException("只有原始协议的授权互访通道可以关闭端到端加密。");
+            var updated = existing with { EndToEndEncryptionEnabled = enabled };
+            if (updated == existing) return (client, existing);
+            return (client with { Channels = client.Channels.Select(channel => channel.ChannelId == channelId ? updated : channel).ToArray() }, updated);
+        }, cancellationToken, onCommitted);
+
+    public async Task<(ChannelConfiguration Channel, AgentPushReport Push)> PatchChannelAsync(
+        string clientId, string channelId, ChannelPatch patch, CancellationToken cancellationToken)
+    {
+        if (patch.HasNullTags()) throw new ChannelUpdateException("tags cannot contain null.");
+        var (channel, push) = await ChangeAsync(clientId, (client, current) =>
+        {
+            var existing = client.Channels.SingleOrDefault(value => value.ChannelId == channelId)
+                ?? throw new ChannelUpdateException("Channel was not found.");
+            if (current.Server.Automation is { } automation && automation.Port == existing.TargetPort &&
+                ConfigurationLoader.IsLoopbackOrUnspecifiedHost(existing.TargetHost))
+                throw new ChannelPatchConflictException("目标是自动化接入通道，请在管理页面修改。");
+
+            var updated = existing with
+            {
+                DisplayName = patch.DisplayName ?? existing.DisplayName,
+                Enabled = patch.Enabled ?? existing.Enabled,
+                MaxConnections = patch.MaxConnections ?? existing.MaxConnections,
+                TargetConnectTimeoutSeconds = patch.TargetConnectTimeoutSeconds ?? existing.TargetConnectTimeoutSeconds,
+                UdpIdleTimeoutSeconds = patch.UdpIdleTimeoutSeconds ?? existing.UdpIdleTimeoutSeconds,
+                Tags = patch.Tags is null ? existing.Tags : NormalizeTags(patch.Tags)
+            };
+            if (existing.HasSameRuntimeSettings(updated) && existing.Tags.SequenceEqual(updated.Tags, StringComparer.Ordinal))
+                return (client, existing);
+            return (client with { Channels = client.Channels.Select(value => value.ChannelId == channelId ? updated : value).ToArray() }, updated);
+        }, cancellationToken);
+        return (channel!, push);
+    }
+
+    public async Task<(ChannelConfiguration Channel, AgentPushReport Push)> CreateAsync(string clientId, ChannelCreateRequest request, CancellationToken cancellationToken, Action? onCommitted = null)
     {
         var (channel, push) = await ChangeAsync(clientId, (client, _) =>
         {
@@ -60,21 +103,21 @@ public sealed class ChannelConfigurationEditor(
                 Tags = NormalizeTags(request.Tags)
             };
             return (client with { Channels = client.Channels.Append(created).ToArray() }, created);
-        }, cancellationToken);
+        }, cancellationToken, onCommitted);
         return (channel ?? throw new ChannelUpdateException("Channel creation did not produce a channel."), push);
     }
 
-    public async Task<AgentPushReport> DeleteAsync(string clientId, string channelId, CancellationToken cancellationToken)
+    public async Task<AgentPushReport> DeleteAsync(string clientId, string channelId, CancellationToken cancellationToken, Action? onCommitted = null)
     {
         var (_, push) = await ChangeAsync(clientId, (client, _) =>
         {
             if (!client.Channels.Any(channel => channel.ChannelId == channelId)) throw new ChannelUpdateException("Channel was not found.");
             return (client with { Channels = client.Channels.Where(channel => channel.ChannelId != channelId).ToArray() }, (ChannelConfiguration?)null);
-        }, cancellationToken);
+        }, cancellationToken, onCommitted);
         return push;
     }
 
-    public async Task<(OutboundMappingConfiguration Mapping, AgentPushReport Push)> CreateMappingAsync(string clientId, MappingCreateRequest request, CancellationToken cancellationToken)
+    public async Task<(OutboundMappingConfiguration Mapping, AgentPushReport Push)> CreateMappingAsync(string clientId, MappingCreateRequest request, CancellationToken cancellationToken, Action? onCommitted = null)
     {
         var (mapping, push) = await ChangeAsync(clientId, (client, current) =>
         {
@@ -82,7 +125,7 @@ public sealed class ChannelConfigurationEditor(
             if (client.OutboundMappings.Any(mapping => mapping.MappingId == mappingId)) throw new ChannelUpdateException("Generated access entry ID already exists.");
             var mapping = ToMapping(mappingId, request, current);
             return (client with { OutboundMappings = client.OutboundMappings.Append(mapping).ToArray() }, mapping);
-        }, cancellationToken);
+        }, cancellationToken, onCommitted);
         return (mapping ?? throw new ChannelUpdateException("Mapping creation failed."), push);
     }
 
@@ -96,7 +139,7 @@ public sealed class ChannelConfigurationEditor(
         return push;
     }
 
-    private async Task<(T? Result, AgentPushReport Push)> ChangeAsync<T>(string clientId, Func<ClientConfiguration, LoadedConfiguration, (ClientConfiguration Updated, T? Result)> change, CancellationToken cancellationToken)
+    private async Task<(T? Result, AgentPushReport Push)> ChangeAsync<T>(string clientId, Func<ClientConfiguration, LoadedConfiguration, (ClientConfiguration Updated, T? Result)> change, CancellationToken cancellationToken, Action? onCommitted = null)
     {
         await writeLock.Gate.WaitAsync(cancellationToken);
         try
@@ -104,6 +147,11 @@ public sealed class ChannelConfigurationEditor(
             var current = loader.Load(configurationPath);
             if (!current.Clients.TryGetValue(clientId, out var client)) throw new ChannelUpdateException("Client was not found.");
             var (updatedClient, result) = change(client, current);
+            if (ReferenceEquals(client, updatedClient))
+            {
+                onCommitted?.Invoke();
+                return (result, AgentPushReport.Offline);
+            }
             loader.ValidateChannelUpdate(current, updatedClient);
             var serialized = JsonSerializer.Serialize(updatedClient, JsonOptions);
             var updatedConfiguration = new LoadedConfiguration(current.Server, current.Clients.ToDictionary(pair => pair.Key, pair => pair.Key == clientId ? updatedClient : pair.Value, StringComparer.Ordinal));
@@ -121,6 +169,7 @@ public sealed class ChannelConfigurationEditor(
             }
 
             runtime.ReplaceConfiguration(updatedConfiguration);
+            onCommitted?.Invoke();
             proxyListeners.RevokeChangedConnections(client, updatedClient);
             peerRelays.RevokeChangedConnections(client, updatedClient);
             var onlyTagsChanged = client.Channels.Count == updatedClient.Channels.Count &&
@@ -204,5 +253,12 @@ public sealed record ChannelCreateRequest(string ChannelId, string DisplayName, 
     public string? SecurityGroupId { get; init; }
     public IReadOnlyList<string> Tags { get; init; } = [];
 }
+public sealed record ChannelPatch(string? DisplayName, bool? Enabled, int? MaxConnections, int? TargetConnectTimeoutSeconds,
+    int? UdpIdleTimeoutSeconds, string[]? Tags)
+{
+    internal bool HasNullTags() => Tags?.Any(tag => tag is null) == true;
+}
+internal sealed class ChannelPatchConflictException(string message) : Exception(message);
+
 public sealed class ChannelUpdateException(string message) : Exception(message);
 public sealed record MappingCreateRequest(string TargetClientId, string TargetChannelId);

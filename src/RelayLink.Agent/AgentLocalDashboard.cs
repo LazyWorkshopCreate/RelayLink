@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,7 +9,39 @@ namespace RelayLink.Agent;
 public sealed class AgentStatus(AgentConfiguration configuration)
 {
     private AgentStatusSnapshot current = new(configuration.ClientId, false, null, [], []);
-    public AgentStatusSnapshot Snapshot => Volatile.Read(ref current);
+    private readonly ConcurrentDictionary<Guid, (string MappingId, string Path)> activeMappingPaths = new();
+
+    public AgentStatusSnapshot Snapshot
+    {
+        get
+        {
+            var snapshot = Volatile.Read(ref current);
+            var byMapping = activeMappingPaths.Values.ToLookup(value => value.MappingId, value => value.Path, StringComparer.Ordinal);
+            return snapshot with
+            {
+                OutboundMappings = snapshot.OutboundMappings.Select(mapping =>
+                {
+                    var paths = byMapping[mapping.MappingId];
+                    return mapping with
+                    {
+                        ActivePaths = new AgentMappingPaths(paths.Count(path => path == PeerTransportPaths.DirectQuic),
+                            paths.Count(path => path == PeerTransportPaths.DirectTcp), paths.Count(path => path == PeerTransportPaths.Relay))
+                    };
+                }).ToArray()
+            };
+        }
+    }
+
+    internal IDisposable ObserveMappingPath(Guid connectionId, string mappingId, string path)
+    {
+        activeMappingPaths.TryAdd(connectionId, (mappingId, path));
+        return new MappingPathLease(activeMappingPaths, connectionId);
+    }
+
+    private sealed class MappingPathLease(ConcurrentDictionary<Guid, (string MappingId, string Path)> active, Guid id) : IDisposable
+    {
+        public void Dispose() => active.TryRemove(id, out _);
+    }
 
     public void SetOnline(ClientConfigSnapshot configurationSnapshot, IReadOnlyList<PeerMappingAddress> addresses, IReadOnlyList<HttpChannelStatus>? httpStates = null,
         IReadOnlyDictionary<string, string>? httpMappingStates = null)
@@ -60,6 +93,11 @@ public sealed record AgentChannelView(string ChannelId, string DisplayName, bool
     public string? HttpState { get; init; }
     public string? EntryScheme { get; init; }
 }
+public sealed record AgentMappingPaths(
+    [property: JsonPropertyName("direct_quic")] int DirectQuic,
+    [property: JsonPropertyName("direct_tcp")] int DirectTcp,
+    int Relay);
+
 public sealed record AgentMappingView(string MappingId, bool Enabled, string TargetClientId, string TargetChannelId, string? LocalAddress)
 {
     public string TransportProtocol { get; init; } = "tcp";
@@ -68,6 +106,7 @@ public sealed record AgentMappingView(string MappingId, bool Enabled, string Tar
     public string? HttpState { get; init; }
     public string? AccessUrl { get; init; }
     public bool? EndToEndEncryptionEnabled { get; init; }
+    public AgentMappingPaths? ActivePaths { get; init; }
 }
 
 public sealed class AgentLocalDashboard : BackgroundService

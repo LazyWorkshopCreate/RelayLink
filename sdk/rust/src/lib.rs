@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::time::Duration;
+use std::sync::{Condvar, Mutex};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 /// 稳定错误码。各语言实现必须保持一致语义。
 pub const ENTRY_UNAVAILABLE: &str = "entry_unavailable";
@@ -24,6 +26,7 @@ pub const INVALID_USAGE: &str = "invalid_usage";
 
 pub const DEFAULT_DASHBOARD_PORT: u16 = 18081;
 pub const MAX_DATAGRAM: usize = 65507;
+const MAX_DISCOVERY_RESPONSE: usize = 2 * 1024 * 1024;
 
 /// 跨语言一致的错误类型，保留稳定 code 字符串。
 #[derive(Debug)]
@@ -100,21 +103,118 @@ pub fn connect_tcp(entry: &EntryDescriptor, connect_timeout: Duration) -> Result
         return Err(RelayLinkError::new(INVALID_USAGE, "connect_timeout 必须大于 0。"));
     }
 
-    let addr = resolve(&entry.endpoint())?;
-    match TcpStream::connect_timeout(&addr, connect_timeout) {
-        Ok(stream) => Ok(stream),
-        Err(error) => Err(classify(&error)),
+    try_addresses(entry, connect_timeout, |addr, remaining| TcpStream::connect_timeout(&addr, remaining), classify)
+}
+
+fn try_addresses<T>(
+    entry: &EntryDescriptor,
+    timeout: Duration,
+    connect: impl FnMut(SocketAddr, Duration) -> io::Result<T>,
+    classify_error: impl Fn(&io::Error) -> RelayLinkError,
+) -> Result<T, RelayLinkError> {
+    let started = Instant::now();
+    let endpoint = entry.endpoint();
+    let addresses = if let Ok(address) = endpoint.parse::<SocketAddr>() {
+        vec![address]
+    } else {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        resolve_within(remaining, move || endpoint.to_socket_addrs().map(|addresses| addresses.collect()))?
+    };
+    try_resolved(addresses, || timeout.saturating_sub(started.elapsed()), connect, classify_error)
+}
+
+static RESOLVERS: ResolverSlots = ResolverSlots::new();
+const MAX_RESOLVERS: usize = 8;
+
+struct ResolverSlots {
+    active: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl ResolverSlots {
+    const fn new() -> Self {
+        Self { active: Mutex::new(0), changed: Condvar::new() }
+    }
+
+    fn acquire(&self, started: Instant, timeout: Duration) -> Option<ResolverSlot<'_>> {
+        let mut active = self.active.lock().unwrap();
+        loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return None;
+            }
+            if *active < MAX_RESOLVERS {
+                *active += 1;
+                return Some(ResolverSlot(self));
+            }
+            active = self.changed.wait_timeout(active, remaining).unwrap().0;
+        }
     }
 }
 
-fn resolve(address: &str) -> Result<SocketAddr, RelayLinkError> {
-    let mut addresses = address
-        .to_socket_addrs()
-        .map_err(|error| RelayLinkError::with_source(ENTRY_NOT_FOUND, "无法解析入口主机。", error))?;
-    addresses
-        .next()
-        .ok_or_else(|| RelayLinkError::new(ENTRY_NOT_FOUND, "入口主机没有可用地址。"))
+struct ResolverSlot<'a>(&'a ResolverSlots);
+impl Drop for ResolverSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.changed.notify_one();
+    }
 }
+
+fn resolve_within(
+    timeout: Duration,
+    resolve: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>, RelayLinkError> {
+    resolve_within_slots(&RESOLVERS, timeout, resolve)
+}
+
+fn resolve_within_slots(
+    slots: &'static ResolverSlots,
+    timeout: Duration,
+    resolve: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>, RelayLinkError> {
+    let timeout_error = || RelayLinkError::new(TIMEOUT, "解析入口主机超时。");
+    let started = Instant::now();
+    let slot = slots.acquire(started, timeout).ok_or_else(timeout_error)?;
+    let (sender, receiver) = sync_channel(1);
+    std::thread::Builder::new().spawn(move || {
+        let _slot = slot;
+        let _ = sender.send(resolve());
+    }).map_err(|error| RelayLinkError::with_source(ENTRY_NOT_FOUND, "无法开始解析入口主机。", error))?;
+
+    match receiver.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+        Ok(Ok(addresses)) if started.elapsed() < timeout => Ok(addresses),
+        Ok(Ok(_)) | Err(RecvTimeoutError::Timeout) => Err(timeout_error()),
+        Ok(Err(error)) => Err(RelayLinkError::with_source(ENTRY_NOT_FOUND, "无法解析入口主机。", error)),
+        Err(RecvTimeoutError::Disconnected) => Err(RelayLinkError::new(ENTRY_NOT_FOUND, "入口解析异常结束。")),
+    }
+}
+
+fn try_resolved<T>(
+    addresses: Vec<SocketAddr>,
+    mut remaining: impl FnMut() -> Duration,
+    mut connect: impl FnMut(SocketAddr, Duration) -> io::Result<T>,
+    classify_error: impl Fn(&io::Error) -> RelayLinkError,
+) -> Result<T, RelayLinkError> {
+    let mut last_error = None;
+    let address_count = addresses.len();
+    for (index, address) in addresses.into_iter().enumerate() {
+        let budget = remaining();
+        if budget.is_zero() {
+            return Err(RelayLinkError::new(TIMEOUT, "连接入口超时。"));
+        }
+        let remaining_addresses = u32::try_from(address_count - index).unwrap_or(u32::MAX);
+        let dial_timeout = (budget / remaining_addresses).max(Duration::from_nanos(1));
+        match connect(address, dial_timeout) {
+            Ok(socket) => return Ok(socket),
+            Err(error) => last_error = Some(classify_error(&error)),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| RelayLinkError::new(ENTRY_NOT_FOUND, "入口主机没有可用地址。")))
+}
+
+#[cfg(test)]
+#[path = "../tests/support/address_budget.rs"]
+mod address_budget_tests;
 
 fn classify(error: &io::Error) -> RelayLinkError {
     if error.kind() == io::ErrorKind::ConnectionRefused || error.raw_os_error() == Some(10061) {
@@ -142,14 +242,12 @@ pub fn bind_udp(entry: &EntryDescriptor) -> Result<UdpSocket, RelayLinkError> {
     if entry.transport != "udp" {
         return Err(RelayLinkError::new(INVALID_USAGE, "该入口不是 UDP。"));
     }
-    let addr = resolve(&entry.endpoint())?;
-    let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    UdpSocket::bind(bind_addr)
-        .and_then(|socket| {
-            socket.connect(addr)?;
-            Ok(socket)
-        })
-        .map_err(|error| RelayLinkError::with_source(ENTRY_UNAVAILABLE, "绑定 UDP 入口失败。", error))
+    try_addresses(entry, Duration::from_secs(5), |addr, _| {
+        let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let socket = UdpSocket::bind(bind_addr)?;
+        socket.connect(addr)?;
+        Ok(socket)
+    }, |error| RelayLinkError::with_source(ENTRY_UNAVAILABLE, "绑定 UDP 入口失败。", clone_error(error)))
 }
 
 /// 发送报文。超限时明确报错，不静默截断。
@@ -201,8 +299,12 @@ pub fn discover_mapping_for_profile(
 
     let mut raw = Vec::new();
     stream
+        .take((MAX_DISCOVERY_RESPONSE + 1) as u64)
         .read_to_end(&mut raw)
         .map_err(|err| classify_http_io(&err))?;
+    if raw.len() > MAX_DISCOVERY_RESPONSE {
+        return Err(RelayLinkError::new(CONFIGURATION_DRIFT, "Agent HTTP 响应超过 2 MiB。"));
+    }
 
     let body = extract_http_body(&raw)?;
     let root = JsonParser::parse(&body)
@@ -214,11 +316,18 @@ pub fn discover_mapping_for_profile(
         .and_then(|val| val.as_array())
         .ok_or_else(|| RelayLinkError::new(ENTRY_NOT_FOUND, "Agent 未返回 servers。"))?;
 
+    let mut found = None;
+    let mut matched_profile = None;
+    let mut ambiguous = false;
     for server in servers {
         let Some(server_obj) = server.as_object() else { continue };
+        if server_obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
+        let server_profile = server_obj.get("profileId").and_then(|v| v.as_str());
         if let Some(wanted_profile) = profile_id {
             if !wanted_profile.is_empty()
-                && server_obj.get("profileId").and_then(|v| v.as_str()) != Some(wanted_profile)
+                && server_profile != Some(wanted_profile)
             {
                 continue;
             }
@@ -243,15 +352,28 @@ pub fn discover_mapping_for_profile(
             let Some((host, port)) = parse_endpoint(address) else {
                 continue;
             };
-            let transport = m_obj
-                .get("transportProtocol")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("tcp");
-            return EntryDescriptor::new(host, port, transport);
+            let transport = match m_obj.get("transportProtocol") {
+                None | Some(JsonVal::Null) => "tcp",
+                Some(JsonVal::Str(value)) if value.is_empty() => "tcp",
+                Some(JsonVal::Str(value)) if value == "tcp" || value == "udp" => value.as_str(),
+                _ => return Err(RelayLinkError::new(CONFIGURATION_DRIFT, "Agent 映射的 transportProtocol 必须为 tcp 或 udp。")),
+            };
+            if found.is_none() {
+                found = Some(EntryDescriptor::new(host, port, transport)
+                    .map_err(|error| RelayLinkError::new(CONFIGURATION_DRIFT, error.message))?);
+                matched_profile = server_profile;
+            } else if matched_profile != server_profile {
+                ambiguous = true;
+            }
         }
     }
 
+    if ambiguous {
+        return Err(RelayLinkError::new(CONFIGURATION_DRIFT, "多个已启用的服务端连接项匹配该入口；请明确指定 profileId。"));
+    }
+    if let Some(entry) = found {
+        return Ok(entry);
+    }
     Err(RelayLinkError::new(ENTRY_NOT_FOUND, "本机 Agent 没有匹配的授权互访入口。"))
 }
 
@@ -353,11 +475,13 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, RelayLinkError> {
         if size == 0 {
             break;
         }
-        if data.len() < size + 2 {
+        let end = size.checked_add(2)
+            .ok_or_else(|| RelayLinkError::new(CONFIGURATION_DRIFT, "Agent 分块长度溢出。"))?;
+        if data.get(size..end) != Some(b"\r\n") {
             return Err(RelayLinkError::new(CONFIGURATION_DRIFT, "Agent 分块数据不完整。"));
         }
         out.extend_from_slice(&data[..size]);
-        data = &data[size + 2..];
+        data = &data[end..];
     }
     Ok(out)
 }

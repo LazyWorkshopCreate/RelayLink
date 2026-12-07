@@ -28,10 +28,15 @@ internal sealed class PeerSessionCoordinator(
     bool directQuicReady = false,
     bool directPlainTcpReady = false,
     PeerDirectPolicySnapshot? serverDirectPolicy = null,
-    ISuspendAwareClock? directClock = null) : IAsyncDisposable
+    ISuspendAwareClock? directClock = null,
+    IPAddress? controlRemoteIp = null,
+    PeerProbeBudgetTracker? existingProbeBudget = null,
+    AgentStatus? status = null) : IAsyncDisposable
 {
-    private sealed class CallerRequestSlot
+    internal sealed class CallerRequestSlot
     {
+        public bool Removed;
+        public PeerDirectAgentAttempt? Attempt;
         public readonly TaskCompletionSource<object> InitialResponse = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource<PeerOpenGrantedMessage> FallbackGrant = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
@@ -40,7 +45,7 @@ internal sealed class PeerSessionCoordinator(
     private readonly ConcurrentDictionary<Guid, PeerRelayConfirmation> relayConfirmations = new();
     private readonly ConcurrentDictionary<Guid, PeerDirectAgentAttempt> directAttempts = new();
     private readonly ISuspendAwareClock clock = directClock ?? SystemSuspendAwareClock.Shared;
-    private readonly PeerProbeBudgetTracker probeBudget = new(
+    private readonly PeerProbeBudgetTracker probeBudget = existingProbeBudget ?? new(
         serverDirectPolicy?.MaxProbesPerMinutePerPeer ?? 60,
         serverDirectPolicy?.MaxConcurrentProbesPerPeer ?? 8,
         serverDirectPolicy?.MaxProbesPerMinutePerDestIp ?? 30,
@@ -301,16 +306,18 @@ internal sealed class PeerSessionCoordinator(
         {
             deadline.CancelAfter(PeerSetupDeadline(0, 0));
             var requestId = Guid.NewGuid();
-            var slot = new CallerRequestSlot();
-            requests[requestId] = slot;
+            var slot = RegisterCallerRequest(requestId);
             try
             {
                 await controlWriter.WriteControlAsync(new Frame(FrameType.PeerOpenRequest, JsonProtocolSerializer.Serialize(new PeerOpenRequestMessage(requestId, mapping.MappingId))), deadline.Token, sessionToken);
                 var initial = await slot.InitialResponse.Task.WaitAsync(deadline.Token);
                 PeerOpenGrantedMessage grant;
-                if (initial is PeerDirectStartMessage directStart)
+                if (initial is PeerDirectAgentAttempt attempt)
                 {
-                    var (handled, fallbackRequired) = await TryRunCallerDirectAsync(directStart, mapping, caller, datagram, deadline, lease);
+                    (bool handled, bool fallbackRequired) result;
+                    try { result = await TryRunCallerDirectAsync(attempt, mapping, caller, datagram, deadline, lease); }
+                    finally { ReleaseCallerAttempt(slot); }
+                    var (handled, fallbackRequired) = result;
                     if (handled) return;
                     if (!fallbackRequired) throw new AuthenticationException("Peer direct authentication failed.");
                     grant = await slot.FallbackGrant.Task.WaitAsync(deadline.Token);
@@ -361,6 +368,7 @@ internal sealed class PeerSessionCoordinator(
                     if (status[0] != (mapping.ApplicationProtocol == "http" ? 2 : 1)) throw new IOException("Peer target was not ready.");
                 }
                 lease.MarkActive();
+                using var observedPath = status?.ObserveMappingPath(grant.ConnectionId, mapping.MappingId, PeerTransportPaths.Relay);
                 deadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 if (datagram is not null) await datagram.RelayAsync(peerStream, mapping.UdpIdleTimeoutSeconds, deadline.Token);
                 else if (tls is not null) await RelayEncryptedSocketAsync(caller!, tls, connection.Framed, deadline.Token, halfCloseDrainTimeout ?? TimeSpan.FromSeconds(300), tcpIdleTimeout ?? TimeSpan.Zero, connection.Abort);
@@ -370,7 +378,7 @@ internal sealed class PeerSessionCoordinator(
             {
                 logger.LogWarning(exception, "Peer caller connection for {MappingId} ended.", mapping.MappingId);
             }
-            finally { requests.TryRemove(requestId, out _); }
+            finally { RemoveCallerRequest(requestId, slot); }
         }
     }
 
@@ -591,7 +599,7 @@ internal sealed class PeerSessionCoordinator(
                 var start = JsonProtocolSerializer.Deserialize<PeerDirectStartMessage>(frame.Payload.Span);
                 if (start.RequestId is { } reqId && start.Binding.CallerSessionId == sessionId)
                 {
-                    if (!requests.TryGetValue(reqId, out var slot) || !slot.InitialResponse.TrySetResult(start))
+                    if (!TryRegisterCallerDirect(reqId, start))
                         logger.LogDebug("Unmatched PeerDirectStart for caller request {RequestId}.", reqId);
                     return;
                 }
@@ -642,10 +650,57 @@ internal sealed class PeerSessionCoordinator(
         }
     }
 
+    internal CallerRequestSlot RegisterCallerRequest(Guid requestId)
+    {
+        var slot = new CallerRequestSlot();
+        if (!requests.TryAdd(requestId, slot)) throw new InvalidOperationException("Duplicate peer request.");
+        return slot;
+    }
+
+    internal void RemoveCallerRequest(Guid requestId, CallerRequestSlot slot)
+    {
+        lock (slot)
+        {
+            slot.Removed = true;
+            requests.TryRemove(new KeyValuePair<Guid, CallerRequestSlot>(requestId, slot));
+        }
+        ReleaseCallerAttempt(slot);
+    }
+
+    private void ReleaseCallerAttempt(CallerRequestSlot slot)
+    {
+        lock (slot)
+        {
+            if (slot.Attempt is not { } attempt) return;
+            slot.Attempt = null;
+            directAttempts.TryRemove(new KeyValuePair<Guid, PeerDirectAgentAttempt>(attempt.Start.Binding.AttemptId, attempt));
+            attempt.Dispose();
+        }
+    }
+
+    private bool TryRegisterCallerDirect(Guid requestId, PeerDirectStartMessage start)
+    {
+        if (!requests.TryGetValue(requestId, out var slot)) return false;
+        lock (slot)
+        {
+            if (slot.Removed || slot.InitialResponse.Task.IsCompleted) return false;
+            var attempt = new PeerDirectAgentAttempt(start, isTarget: false, clock, sessionToken);
+            if (!directAttempts.TryAdd(start.Binding.AttemptId, attempt))
+            {
+                attempt.Dispose();
+                return false;
+            }
+            slot.Attempt = attempt;
+            if (slot.InitialResponse.TrySetResult(attempt)) return true;
+            ReleaseCallerAttempt(slot);
+            return false;
+        }
+    }
+
     private PeerProbePolicy BuildProbePolicy()
     {
         var excluded = new List<IPEndPoint>();
-        if (IPAddress.TryParse(agent.ServerHost, out var serverIp))
+        if ((controlRemoteIp ?? (IPAddress.TryParse(agent.ServerHost, out var literal) ? literal : null)) is { } serverIp)
         {
             excluded.Add(new IPEndPoint(serverIp, agent.ServerPort));
             excluded.Add(new IPEndPoint(serverIp, agent.EffectiveDataPort));
@@ -657,17 +712,58 @@ internal sealed class PeerSessionCoordinator(
             excluded);
     }
 
+    private IReadOnlyList<IPAddress?> DirectBindAddresses()
+    {
+        if (agent.PeerDirect?.AllowedInterfaces is { Count: > 0 } interfaces)
+            return PeerCandidateGatherer.GetLocalHostAddresses(interfaces);
+        return [null];
+    }
+
+    private IReadOnlyList<T> BindDirectSockets<T>(Func<IPAddress?, T> bind)
+    {
+        var sockets = new List<T>();
+        foreach (var address in DirectBindAddresses())
+        {
+            try { sockets.Add(bind(address)); }
+            catch (SocketException ex)
+            {
+                logger.LogDebug(ex, "Could not bind a direct socket to {Address}.", address);
+            }
+        }
+        return sockets.Count > 0 ? sockets : throw new PeerDirectConnectivityException("No socket could bind to a permitted direct interface.");
+    }
+
+    private async Task<IReadOnlyList<PeerDirectCandidate>> GatherDirectUdpCandidatesAsync(
+        IReadOnlyList<UdpClient> sockets, int probeTimeoutMs, CancellationToken ct)
+    {
+        var gathered = await Task.WhenAll(sockets.Select(socket => PeerQuicDirectTransport.GatherUdpCandidatesAsync(
+            socket, agent.PeerDirect?.AllowedInterfaces, EffectiveStunServers, probeTimeoutMs, ct)));
+        return gathered.SelectMany(candidates => candidates).OrderBy(candidate => candidate.Kind != "host").Take(8).ToArray();
+    }
+
+    private static TcpListener BindDirectTcpListener(IPAddress? address)
+    {
+        var listener = address is null ? TcpListener.Create(0) : new TcpListener(address, 0);
+        try
+        {
+            listener.Start();
+            return listener;
+        }
+        catch { listener.Stop(); throw; }
+    }
+
     private IReadOnlyList<string> EffectiveStunServers =>
         agent.PeerDirect?.StunServers is { Count: > 0 } local ? local : (serverDirectPolicy?.StunServers ?? []);
 
     private async Task<(bool Handled, bool FallbackRequired)> TryRunCallerDirectAsync(
-        PeerDirectStartMessage start,
+        PeerDirectAgentAttempt attempt,
         OutboundMappingSnapshot mapping,
         Socket? callerSocket,
         DatagramSession? datagram,
         CancellationTokenSource overallDeadline,
         AgentConnectionQuota.Lease quotaLease)
     {
+        var start = attempt.Start;
         var encrypted = mapping.EndToEndEncryptionEnabled ?? true;
         var expectedMode = encrypted ? PeerDirectModes.QuicEncrypted : PeerDirectModes.TcpPlaintext;
         var expectedPath = encrypted ? PeerTransportPaths.DirectQuic : PeerTransportPaths.DirectTcp;
@@ -684,15 +780,8 @@ internal sealed class PeerSessionCoordinator(
             return (false, false);
         }
 
-        var attempt = new PeerDirectAgentAttempt(start, isTarget: false, clock, sessionToken);
-        if (!directAttempts.TryAdd(start.Binding.AttemptId, attempt))
-        {
-            attempt.Dispose();
-            return (false, false);
-        }
-
         overallDeadline.CancelAfter(Math.Max(start.ProbeTimeoutMs + 4000, 10_000));
-        UdpClient? externalUdp = null;
+        IReadOnlyList<UdpClient> externalUdp = [];
         PeerDirectConnectionHandle? directHandle = null;
         long bytesToTarget = 0, bytesToCaller = 0, reportSeq = 0;
         var activeStarted = false;
@@ -705,9 +794,8 @@ internal sealed class PeerSessionCoordinator(
 
             if (encrypted)
             {
-                externalUdp = PeerQuicDirectTransport.CreateExternalUdpSocket();
-                var localCandidates = await PeerQuicDirectTransport.GatherUdpCandidatesAsync(
-                    externalUdp, agent.PeerDirect?.AllowedInterfaces, EffectiveStunServers, start.ProbeTimeoutMs, attemptCts.Token);
+                externalUdp = BindDirectSockets(PeerQuicDirectTransport.CreateExternalUdpSocket);
+                var localCandidates = await GatherDirectUdpCandidatesAsync(externalUdp, start.ProbeTimeoutMs, attemptCts.Token);
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectCandidates, JsonProtocolSerializer.Serialize(
                     new PeerDirectCandidatesMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, localCandidates))), attemptCts.Token);
 
@@ -724,7 +812,8 @@ internal sealed class PeerSessionCoordinator(
                         probePolicy,
                         probeBudget,
                         start.ProbeTimeoutMs,
-                        attemptCts.Token);
+                        attemptCts.Token,
+                        start.DirectAuthV2);
                 }
                 else
                 {
@@ -746,7 +835,9 @@ internal sealed class PeerSessionCoordinator(
                     probePolicy,
                     probeBudget,
                     start.ProbeTimeoutMs,
-                    attemptCts.Token);
+                    attemptCts.Token,
+                    agent.PeerDirect?.AllowedInterfaces,
+                    start.DirectAuthV2);
             }
 
             // Anchor first lease at exact moment Ready is transmitted over control.
@@ -754,7 +845,7 @@ internal sealed class PeerSessionCoordinator(
             await SendControlSafeAsync(new Frame(FrameType.PeerDirectReady, JsonProtocolSerializer.Serialize(
                 new PeerDirectReadyMessage(start.Binding, start.AttemptSeq, directHandle.HandshakeId, expectedPath))), attemptCts.Token);
 
-            var leaseGrant = await attempt.WaitFirstLeaseAsync(attemptCts.Token);
+            await ConfirmFirstLeaseAsync(attempt, attemptCts.Token);
             var targetReady = await attempt.WaitTargetReadyAsync(attemptCts.Token);
             if (!string.Equals(targetReady.HandshakeId, directHandle.HandshakeId, StringComparison.Ordinal) ||
                 !attempt.IsFirstLeaseValid() ||
@@ -765,6 +856,7 @@ internal sealed class PeerSessionCoordinator(
 
             activeStarted = true;
             quotaLease.MarkActive();
+            using var observedPath = status?.ObserveMappingPath(start.Binding.ConnectionId, mapping.MappingId, expectedPath);
             overallDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
 
             using var activeCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken, attempt.ActiveToken, datagram?.Token ?? CancellationToken.None);
@@ -784,7 +876,8 @@ internal sealed class PeerSessionCoordinator(
                         mapping.UdpIdleTimeoutSeconds,
                         activeCts.Token,
                         n => Interlocked.Add(ref bytesToTarget, n),
-                        n => Interlocked.Add(ref bytesToCaller, n));
+                        n => Interlocked.Add(ref bytesToCaller, n),
+                        ensureLeaseValid: attempt.RequireValidLease);
                 }
                 else
                 {
@@ -797,7 +890,8 @@ internal sealed class PeerSessionCoordinator(
                         () => _ = directHandle.DisposeAsync(),
                         n => Interlocked.Add(ref bytesToTarget, n),
                         n => Interlocked.Add(ref bytesToCaller, n),
-                        isTargetSide: false);
+                        isTargetSide: false,
+                        ensureLeaseValid: attempt.RequireValidLease);
                 }
             }
             catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ProtocolException or QuicException)
@@ -814,28 +908,26 @@ internal sealed class PeerSessionCoordinator(
         }
         catch (PeerDirectAuthException ex)
         {
-            await SendDirectCancelAndAckAsync(start, ex.Message, authFailed: true, CancellationToken.None);
+            await SendDirectCancelAndAckAsync(start, ex.Message, authFailed: true, CancellationToken.None, attempt.TargetDialed);
             return (false, false);
         }
         catch (Exception ex) when (!activeStarted)
         {
             logger.LogInformation(ex, "Peer caller direct attempt {ConnectionId} did not succeed; signaling fallback.", start.Binding.ConnectionId);
             if (!attempt.AuthFailed)
-                await SendDirectCancelAndAckAsync(start, attempt.CancelReason ?? "probe_failed", authFailed: false, CancellationToken.None);
+                await SendDirectCancelAndAckAsync(start, attempt.CancelReason ?? "probe_failed", authFailed: false, CancellationToken.None, attempt.TargetDialed);
             return (false, !attempt.AuthFailed && !sessionToken.IsCancellationRequested && datagram?.Token.IsCancellationRequested != true);
         }
         finally
         {
-            if (activeStarted)
+            if (directHandle is not null) await directHandle.DisposeAsync();
+            else foreach (var socket in externalUdp) socket.Dispose();
+            if (attempt.LeaseId != Guid.Empty)
             {
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectClosed, JsonProtocolSerializer.Serialize(
                     new PeerDirectClosedMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, closeReason,
                         Interlocked.Read(ref bytesToTarget), Interlocked.Read(ref bytesToCaller), Interlocked.Increment(ref reportSeq)))), CancellationToken.None);
             }
-            if (directHandle is not null) await directHandle.DisposeAsync();
-            else externalUdp?.Dispose();
-            directAttempts.TryRemove(start.Binding.AttemptId, out _);
-            attempt.Dispose();
         }
     }
 
@@ -907,8 +999,8 @@ internal sealed class PeerSessionCoordinator(
             return;
         }
 
-        UdpClient? externalUdp = null;
-        TcpListener? passiveTcp = null;
+        IReadOnlyList<UdpClient> externalUdp = [];
+        IReadOnlyList<TcpListener> passiveTcp = [];
         PeerDirectConnectionHandle? directHandle = null;
         var activeStarted = false;
         var closeReason = "completed";
@@ -921,9 +1013,8 @@ internal sealed class PeerSessionCoordinator(
 
             if (channel.EndToEndEncryptionEnabled)
             {
-                externalUdp = PeerQuicDirectTransport.CreateExternalUdpSocket();
-                var localCandidates = await PeerQuicDirectTransport.GatherUdpCandidatesAsync(
-                    externalUdp, agent.PeerDirect?.AllowedInterfaces, EffectiveStunServers, start.ProbeTimeoutMs, deadline.Token);
+                externalUdp = BindDirectSockets(PeerQuicDirectTransport.CreateExternalUdpSocket);
+                var localCandidates = await GatherDirectUdpCandidatesAsync(externalUdp, start.ProbeTimeoutMs, deadline.Token);
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectCandidates, JsonProtocolSerializer.Serialize(
                     new PeerDirectCandidatesMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, localCandidates))), deadline.Token);
 
@@ -940,7 +1031,8 @@ internal sealed class PeerSessionCoordinator(
                         probePolicy,
                         probeBudget,
                         start.ProbeTimeoutMs,
-                        deadline.Token);
+                        deadline.Token,
+                        start.DirectAuthV2);
                 }
                 else
                 {
@@ -949,10 +1041,14 @@ internal sealed class PeerSessionCoordinator(
             }
             else
             {
-                passiveTcp = new TcpListener(IPAddress.Any, 0);
-                passiveTcp.Start();
-                var listenPort = ((IPEndPoint)passiveTcp.LocalEndpoint).Port;
-                var localCandidates = PeerPlainTcpDirectTransport.GatherTcpCandidates(listenPort, agent.PeerDirect?.AllowedInterfaces);
+                passiveTcp = BindDirectSockets(BindDirectTcpListener);
+                var localCandidates = passiveTcp.SelectMany(listener =>
+                {
+                    var endpoint = (IPEndPoint)listener.LocalEndpoint;
+                    return agent.PeerDirect?.AllowedInterfaces is { Count: > 0 }
+                        ? [new PeerDirectCandidate(endpoint.Address.ToString(), endpoint.Port, "host", "tcp")]
+                        : PeerPlainTcpDirectTransport.GatherTcpCandidates(endpoint.Port);
+                }).Take(8).ToArray();
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectCandidates, JsonProtocolSerializer.Serialize(
                     new PeerDirectCandidatesMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, localCandidates))), deadline.Token);
 
@@ -963,10 +1059,12 @@ internal sealed class PeerSessionCoordinator(
                     channel.AccessSecret!,
                     start.EphemeralBindKey ?? string.Empty,
                     start.ServerChallenge,
+                    probePolicy,
                     serverDirectPolicy?.MaxUnauthenticatedPlaintextTcpAccepts ?? 16,
                     start.ProbeTimeoutMs,
-                    deadline.Token);
-                passiveTcp.Stop();
+                    deadline.Token,
+                    start.DirectAuthV2);
+                foreach (var listener in passiveTcp) listener.Stop();
             }
 
             // Anchor first lease at exact moment Ready is transmitted over control.
@@ -974,10 +1072,8 @@ internal sealed class PeerSessionCoordinator(
             await SendControlSafeAsync(new Frame(FrameType.PeerDirectReady, JsonProtocolSerializer.Serialize(
                 new PeerDirectReadyMessage(start.Binding, start.AttemptSeq, directHandle.HandshakeId, expectedPath))), deadline.Token);
 
-            var grantTask = attempt.WaitFirstLeaseAsync(deadline.Token);
-            var prepTask = attempt.WaitPrepareAsync(deadline.Token);
-            await Task.WhenAll(grantTask, prepTask);
-            var prepare = await prepTask;
+            await ConfirmFirstLeaseAsync(attempt, deadline.Token);
+            var prepare = await attempt.WaitPrepareAsync(deadline.Token);
 
             if (!string.Equals(prepare.HandshakeId, directHandle.HandshakeId, StringComparison.Ordinal) ||
                 !attempt.IsFirstLeaseValid() ||
@@ -992,8 +1088,10 @@ internal sealed class PeerSessionCoordinator(
             {
                 using var targetTimeout = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
                 targetTimeout.CancelAfter(TimeSpan.FromSeconds(channel.TargetConnectTimeoutSeconds));
-                using var udpTarget = await DatagramRelay.ConnectTargetAsync(channel.TargetHost, channel.TargetPort, targetTimeout.Token);
+                attempt.RequireValidLease();
                 attempt.TargetDialed = true;
+                using var udpTarget = await DatagramRelay.ConnectTargetAsync(channel.TargetHost, channel.TargetPort, targetTimeout.Token);
+                attempt.RequireValidLease();
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectTargetReady, JsonProtocolSerializer.Serialize(
                     new PeerDirectTargetReadyMessage(start.Binding, start.AttemptSeq, directHandle.HandshakeId, prepare.PreparationId))), deadline.Token);
                 activeStarted = true;
@@ -1003,7 +1101,8 @@ internal sealed class PeerSessionCoordinator(
                 var renewTask = RunLeaseRenewalLoopAsync(attempt, start, isTargetSide: true, () => (0, 0, 0), activeCts);
                 try
                 {
-                    await DatagramRelay.RunTargetAsync(directHandle.Stream, udpTarget, channel.UdpIdleTimeoutSeconds, activeCts.Token);
+                    await DatagramRelay.RunTargetAsync(directHandle.Stream, udpTarget, channel.UdpIdleTimeoutSeconds, activeCts.Token,
+                        ensureLeaseValid: attempt.RequireValidLease);
                 }
                 catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ProtocolException or QuicException)
                 {
@@ -1020,9 +1119,11 @@ internal sealed class PeerSessionCoordinator(
                 using var tcpTarget = new TcpClient();
                 using var targetTimeout = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
                 targetTimeout.CancelAfter(TimeSpan.FromSeconds(channel.TargetConnectTimeoutSeconds));
+                attempt.RequireValidLease();
+                attempt.TargetDialed = true;
                 await tcpTarget.ConnectAsync(channel.TargetHost, channel.TargetPort, targetTimeout.Token);
                 tcpTarget.NoDelay = true;
-                attempt.TargetDialed = true;
+                attempt.RequireValidLease();
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectTargetReady, JsonProtocolSerializer.Serialize(
                     new PeerDirectTargetReadyMessage(start.Binding, start.AttemptSeq, directHandle.HandshakeId, prepare.PreparationId))), deadline.Token);
                 activeStarted = true;
@@ -1039,7 +1140,8 @@ internal sealed class PeerSessionCoordinator(
                         halfCloseDrainTimeout ?? TimeSpan.FromSeconds(300),
                         tcpIdleTimeout ?? TimeSpan.Zero,
                         () => _ = directHandle.DisposeAsync(),
-                        isTargetSide: true);
+                        isTargetSide: true,
+                        ensureLeaseValid: attempt.RequireValidLease);
                 }
                 catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ProtocolException or QuicException)
                 {
@@ -1054,24 +1156,24 @@ internal sealed class PeerSessionCoordinator(
         }
         catch (PeerDirectAuthException ex)
         {
-            await SendDirectCancelAndAckAsync(start, ex.Message, authFailed: true, CancellationToken.None);
+            await SendDirectCancelAndAckAsync(start, ex.Message, authFailed: true, CancellationToken.None, attempt.TargetDialed);
         }
         catch (Exception ex) when (!activeStarted)
         {
             logger.LogInformation(ex, "Peer target direct attempt {ConnectionId} ended before active.", start.Binding.ConnectionId);
             if (!attempt.AuthFailed)
-                await SendDirectCancelAndAckAsync(start, attempt.CancelReason ?? "probe_failed", authFailed: false, CancellationToken.None);
+                await SendDirectCancelAndAckAsync(start, attempt.CancelReason ?? "probe_failed", authFailed: false, CancellationToken.None, attempt.TargetDialed);
         }
         finally
         {
-            try { passiveTcp?.Stop(); } catch { }
-            if (activeStarted)
+            foreach (var listener in passiveTcp) listener.Stop();
+            if (directHandle is not null) await directHandle.DisposeAsync();
+            else foreach (var socket in externalUdp) socket.Dispose();
+            if (attempt.LeaseId != Guid.Empty)
             {
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectClosed, JsonProtocolSerializer.Serialize(
                     new PeerDirectClosedMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, closeReason, 0, 0, 0))), CancellationToken.None);
             }
-            if (directHandle is not null) await directHandle.DisposeAsync();
-            else externalUdp?.Dispose();
             directAttempts.TryRemove(start.Binding.AttemptId, out _);
             attempt.Dispose();
         }
@@ -1107,10 +1209,10 @@ internal sealed class PeerSessionCoordinator(
                     return;
                 }
 
-                var waiter = attempt.PrepareRenewalWaiter();
+                var waiter = attempt.PrepareRenewalWaiter(out var renewalSeq);
                 var (toTarget, toCaller, seq) = snapshotBytes();
                 await SendControlSafeAsync(new Frame(FrameType.PeerDirectLeaseRenew, JsonProtocolSerializer.Serialize(
-                    new PeerDirectLeaseRenewMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, attempt.LeaseId, toTarget, toCaller, seq))), activeCts.Token);
+                    new PeerDirectLeaseRenewMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, attempt.LeaseId, toTarget, toCaller, seq, renewalSeq))), activeCts.Token);
 
                 var grant = await waiter.WaitAsync(TimeSpan.FromMilliseconds(Math.Max(500, attempt.RemainingLeaseMs)), activeCts.Token);
                 if (attempt.RemainingLeaseMs <= 0 || grant.LeaseId != attempt.LeaseId)
@@ -1131,12 +1233,21 @@ internal sealed class PeerSessionCoordinator(
         }
     }
 
-    private async Task SendDirectCancelAndAckAsync(PeerDirectStartMessage start, string reason, bool authFailed, CancellationToken ct)
+    private async Task ConfirmFirstLeaseAsync(PeerDirectAgentAttempt attempt, CancellationToken cancellationToken)
+    {
+        var grant = await attempt.WaitFirstLeaseAsync(cancellationToken);
+        attempt.RequireValidLease();
+        if (attempt.Start.ConfirmFirstLease)
+            await SendControlSafeAsync(new Frame(FrameType.PeerDirectLeaseAck, JsonProtocolSerializer.Serialize(
+                new PeerDirectLeaseAckMessage(grant.ConnectionId, grant.AttemptId, grant.AttemptSeq, grant.LeaseId))), cancellationToken);
+    }
+
+    private async Task SendDirectCancelAndAckAsync(PeerDirectStartMessage start, string reason, bool authFailed, CancellationToken ct, bool targetDialed = false)
     {
         await SendControlSafeAsync(new Frame(FrameType.PeerDirectCancel, JsonProtocolSerializer.Serialize(
             new PeerDirectCancelMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, reason, authFailed))), ct);
         await SendControlSafeAsync(new Frame(FrameType.PeerDirectCancelAck, JsonProtocolSerializer.Serialize(
-            new PeerDirectCancelAckMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, TargetDialed: false))), ct);
+            new PeerDirectCancelAckMessage(start.Binding.ConnectionId, start.Binding.AttemptId, start.AttemptSeq, TargetDialed: targetDialed))), ct);
     }
 
     private async Task SendControlSafeAsync(Frame frame, CancellationToken ct)

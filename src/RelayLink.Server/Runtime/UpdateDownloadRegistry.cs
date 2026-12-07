@@ -48,8 +48,11 @@ public sealed class UpdateDownloadRegistry(UpdateConfiguration settings)
         lock (gate)
         {
             session.CancelUpdatePreparation(requestId);
-            if (!leases.TryGetValue(session.SessionId, out cancelled) || cancelled.Claimed || cancelled.Grant.RequestId != requestId) return;
+            if (!leases.TryGetValue(session.SessionId, out cancelled) || cancelled.Grant.RequestId != requestId) return;
             cancelled.Cancelled = true;
+            cancelled.TransferCancellation.Cancel();
+            // The data connection owns the file handle once it claims the lease.
+            if (cancelled.Claimed) return;
             leases.Remove(session.SessionId);
         }
         DisposeResources(cancelled);
@@ -78,6 +81,7 @@ public sealed class UpdateDownloadRegistry(UpdateConfiguration settings)
     {
         lease.Expiry.Cancel();
         lease.Expiry.Dispose();
+        lease.TransferCancellation.Dispose();
         lease.File.Dispose();
     }
 
@@ -89,6 +93,7 @@ public sealed class UpdateDownloadRegistry(UpdateConfiguration settings)
         public long Generation => File.Generation;
         internal Session.UpdatePreparation Pending { get; } = pending;
         public CancellationTokenSource Expiry { get; } = new();
+        public CancellationTokenSource TransferCancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(pending.Token);
         public bool Claimed { get; set; }
         public bool Cancelled { get; set; }
 

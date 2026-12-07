@@ -35,6 +35,9 @@ public static class JsonProtocolSerializer
             obj.Remove("httpIngress");
             obj.Remove("relayControlReady");
             obj.Remove("mappingEncryptionStatus");
+            obj.Remove("peerRoutingPolicyStatus");
+            obj.Remove("peerDirectLeaseAckReady");
+            obj.Remove("directAuthV2");
             if (obj.ContainsKey("mappingId") && obj.ContainsKey("accessSecret")) obj.Remove("endToEndEncryptionEnabled");
             obj.Remove("relayBinding");
             obj.Remove("updateCapability");

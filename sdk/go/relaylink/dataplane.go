@@ -167,6 +167,7 @@ func SendUDP(conn *net.UDPConn, payload []byte) error {
 type agentSnapshot struct {
 	Servers []struct {
 		ProfileID string `json:"profileId"`
+		Enabled   *bool  `json:"enabled"`
 		Mappings  []struct {
 			Enabled           *bool   `json:"enabled"`
 			TargetClientID    string  `json:"targetClientId"`
@@ -228,8 +229,11 @@ func DiscoverMappingForProfile(targetClientID, targetChannelID string, dashboard
 		return nil, &RelayLinkError{Code: ConfigurationDrift, Message: "Agent 返回了无法解析的内容。", Err: err}
 	}
 
+	var match *EntryDescriptor
+	var matchedProfile string
+	ambiguous := false
 	for _, server := range snapshot.Servers {
-		if profileID != "" && server.ProfileID != profileID {
+		if (server.Enabled != nil && !*server.Enabled) || (profileID != "" && server.ProfileID != profileID) {
 			continue
 		}
 		for _, mapping := range server.Mappings {
@@ -254,9 +258,26 @@ func DiscoverMappingForProfile(targetClientID, targetChannelID string, dashboard
 			if transport == "" {
 				transport = "tcp"
 			}
-			return NewEntryDescriptor(host, port, transport)
+			if transport != "tcp" && transport != "udp" {
+				return nil, &RelayLinkError{Code: ConfigurationDrift, Message: "Agent 映射的 transportProtocol 必须为 tcp 或 udp。", Err: newError(InvalidUsage, "transport 必须为 tcp 或 udp。")}
+			}
+			entry, err := NewEntryDescriptor(host, port, transport)
+			if err != nil {
+				return nil, err
+			}
+			if match == nil {
+				match = entry
+				matchedProfile = server.ProfileID
+			} else if matchedProfile != server.ProfileID {
+				ambiguous = true
+			}
 		}
 	}
-
+	if ambiguous {
+		return nil, newError(ConfigurationDrift, "多个已启用的服务端连接项匹配该入口；请明确指定 profileId。")
+	}
+	if match != nil {
+		return match, nil
+	}
 	return nil, newError(EntryNotFound, "本机 Agent 没有匹配的授权互访入口。")
 }

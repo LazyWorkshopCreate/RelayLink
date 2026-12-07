@@ -8,8 +8,8 @@ namespace RelayLink.Agent;
 public sealed record AgentPeerDirectConfiguration
 {
     public bool Enabled { get; init; } = true;
-    public IReadOnlyList<string> AllowedCidrs { get; init; } = [];
-    public IReadOnlyList<string> AllowedPortRanges { get; init; } = [];
+    public IReadOnlyList<string>? AllowedCidrs { get; init; }
+    public IReadOnlyList<string>? AllowedPortRanges { get; init; }
     public IReadOnlyList<string> AllowedInterfaces { get; init; } = [];
     public IReadOnlyList<string> StunServers { get; init; } = [];
 }

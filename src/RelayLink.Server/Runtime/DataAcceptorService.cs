@@ -92,8 +92,9 @@ public sealed class DataAcceptorService(
                             await TryRejectAsync(writer, deadline.Token);
                             return;
                         }
+                        using var acceptTransfer = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, update.TransferCancellation.Token);
                         await writer.WriteAsync(new Frame(FrameType.UpdateDownloadAccepted, JsonProtocolSerializer.Serialize(
-                            new UpdateDownloadAcceptedMessage(update.Grant.RequestId, update.Grant.FileSize))), deadline.Token);
+                            new UpdateDownloadAcceptedMessage(update.Grant.RequestId, update.Grant.FileSize))), acceptTransfer.Token);
                     }
                     else if (first?.Type == FrameType.PeerBindData)
                     {
@@ -139,7 +140,7 @@ public sealed class DataAcceptorService(
 
     private async Task SendUpdateAsync(TcpClient client, NetworkStream stream, UpdateDownloadRegistry.Lease lease, CancellationToken stoppingToken)
     {
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lease.Session.LifetimeToken);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lease.Session.LifetimeToken, lease.TransferCancellation.Token);
         var cancellationToken = lifetime.Token;
         var buffer = new byte[UpdateBufferSize];
         var remaining = lease.Grant.FileSize;

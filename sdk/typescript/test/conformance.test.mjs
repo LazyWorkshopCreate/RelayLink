@@ -96,7 +96,7 @@ test("IPv6 formatting, TCP half-close, timeout, and UDP round-trip", async () =>
   try {
     const client = await connectTcp(new EntryDescriptor("127.0.0.1", tcpPort), 5000);
     client.write("hello");
-    shutdownWrite(client);
+    await shutdownWrite(client);
     const reply = await new Promise((resolve, reject) => {
       const chunks = [];
       client.on("data", (d) => chunks.push(d));
@@ -174,10 +174,21 @@ test("discoverMapping handles UDP, skips disabled, disambiguates profileId, and 
     assert.equal(udp.port, 20002);
     assert.equal(udp.endpoint(), "[::1]:20002");
 
+    await assert.rejects(discoverMapping("v", "dup", port), (e) => e.code === ConfigurationDrift && e.message.includes("profileId"));
+    const reversed = JSON.parse(body);
+    reversed.servers.reverse();
+    body = JSON.stringify(reversed);
+    await assert.rejects(discoverMapping("v", "dup", port, ""), (e) => e.code === ConfigurationDrift);
     const west = await discoverMapping("v", "dup", port, "west");
     assert.equal(west.port, 22002);
 
     await assert.rejects(discoverMapping("v", "missing", port), (e) => e instanceof RelayLinkError && e.code === EntryNotFound);
+
+    body = body.replace('"transportProtocol":"tcp"', '"transportProtocol":"sctp"');
+    await assert.rejects(
+      discoverMapping("v", "dup", port),
+      (e) => e instanceof RelayLinkError && e.code === ConfigurationDrift && e.message.includes("transportProtocol"),
+    );
 
     body = "{bad-json";
     await assert.rejects(discoverMapping("v", "u", port), (e) => e instanceof RelayLinkError && e.code === ConfigurationDrift);

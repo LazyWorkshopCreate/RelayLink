@@ -2,6 +2,7 @@ import { cp, mkdir, readFile, readdir, rm, writeFile, stat } from "node:fs/promi
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
+import { orderReleaseFiles } from "./release-versions.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sourceDirectory = path.join(root, "website");
@@ -37,14 +38,7 @@ for (const entry of catalog) {
         await stat(path.join(root, entry.sourceEn));
     }
 }
-const releaseFiles = (await readdir(path.join(root, "docs/releases"))).filter(file => /^v\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?\.md$/i.test(file));
-const parts = version => version.replace(/^v/, "").split(/[.-]/);
-releaseFiles.sort((a, b) => {
-    const left = parts(a.replace(/\.md$/, "")), right = parts(b.replace(/\.md$/, ""));
-    for (const i of [0, 1, 2]) if (+left[i] !== +right[i]) return +right[i] - +left[i];
-    if (!left[3] || !right[3]) return !left[3] ? -1 : 1;
-    return right[3].localeCompare(left[3]) || +right[4] - +left[4];
-});
+const releaseFiles = orderReleaseFiles(await readdir(path.join(root, "docs/releases")));
 const translations = JSON.parse(await readFile(path.join(sourceDirectory, "release-translations.en.json"), "utf8"));
 const releases = [];
 for (const file of releaseFiles) {

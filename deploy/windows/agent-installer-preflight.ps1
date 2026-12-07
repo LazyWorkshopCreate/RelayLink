@@ -65,7 +65,7 @@ if ($Mode -ne 'Update') {
     if ([string]::IsNullOrWhiteSpace($ConfigurationPath) -or -not (Test-Path -LiteralPath $ConfigurationPath -PathType Leaf)) {
         throw 'Select an Agent JSON configuration file.'
     }
-    try { $configuration = Get-Content -LiteralPath $ConfigurationPath -Raw | ConvertFrom-Json }
+    try { $configuration = Get-Content -LiteralPath $ConfigurationPath -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { throw 'Selected Agent configuration is not valid JSON.' }
     if ($null -eq $configuration -or -not ($configuration.PSObject.Properties.Name -contains 'servers') -or
         -not ($configuration.servers -is [array])) {

@@ -553,6 +553,14 @@ describe('管理控制台', () => {
         expect(screen.getByText('最近 24 小时')).toBeTruthy();
     });
 
+    it('授权互访通道的历史图表说明包含中继与直连字节', async () => {
+        fakeApi(false, undefined, { connectionEncryption: true });
+        const user = userEvent.setup();
+        render(<App />);
+        await user.click(await screen.findByTitle('查看此通道中继与直连历史流量'));
+        expect(await screen.findByText(/历史汇总服务端中继字节与 Agent 上报的直连字节/)).toBeTruthy();
+    });
+
     it('HTTP 映射显示并复制完整入口地址', async () => {
         const address = 'http://relaylink-peer.test:23456';
         fakeApi(true, address);

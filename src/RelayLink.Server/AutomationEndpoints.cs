@@ -427,116 +427,90 @@ public static class AutomationEndpoints
 
         // B 类：通道受控写入。字段白名单，未列出的一律 unknown_field。
         app.MapPatch(Prefix + "/clients/{clientId}/channels/{channelId}", async (string clientId, string channelId,
-            HttpContext context, AutomationTokenService tokens, ServerRuntime runtime,
+            HttpContext context, AutomationTokenService tokens,
             ChannelConfigurationEditor editor, IdempotencyCache idempotency) =>
         {
             var denial = await tokens.AuthorizeAsync(context.Request, AutomationScopes.ChannelsWrite, context.RequestAborted);
             if (denial.Authorized is null)
                 return AutomationJson.Error(denial.Code, denial.Message, AutomationJson.StatusFor(denial.Code), AutomationJson.IsRetryable(denial.Code), details: denial.Details);
 
-            var key = context.Request.Headers[AutomationJson.IdempotencyHeader].ToString();
-            if (string.IsNullOrWhiteSpace(key) || !Guid.TryParse(key, out _))
+            if (!Guid.TryParse(context.Request.Headers[AutomationJson.IdempotencyHeader].ToString(), out var key) || key == Guid.Empty)
                 return AutomationJson.Error(AutomationErrors.ValidationFailed, "缺少有效的 Idempotency-Key（UUID）。", 400);
 
-            if (!runtime.Configuration.Clients.TryGetValue(clientId, out var owner) ||
-                owner.Channels.All(channel => channel.ChannelId != channelId))
-                return AutomationJson.Error(AutomationErrors.NotFound, "通道不存在。", 404);
-
-            // 自动化接入通道自身不可经自动化停用：会当场断掉本 CLI 的连接。
-            if (idempotency.IsAutomationChannel(runtime, clientId, channelId))
-                return AutomationJson.Error(AutomationErrors.Conflict,
-                    "目标是当前自动化接入通道，禁止经自动化停用或修改；请改走管理页面。", 409);
-
-            PatchBody? patch;
+            ChannelPatch? patch;
             try
             {
-                patch = await JsonSerializer.DeserializeAsync<PatchBody>(context.Request.Body, AutomationJson.Options, context.RequestAborted);
+                patch = await JsonSerializer.DeserializeAsync<ChannelPatch>(context.Request.Body, AutomationJson.Options, context.RequestAborted);
             }
             catch (JsonException exception)
             {
                 return AutomationJson.Error(AutomationErrors.UnknownField, $"请求体包含未允许的字段：{exception.Message}", 400);
             }
-
             if (patch is null) return AutomationJson.Error(AutomationErrors.ValidationFailed, "请求体为空。", 400);
+            if (patch.HasNullTags()) return AutomationJson.Error(AutomationErrors.ValidationFailed, "tags 中的元素必须为字符串。", 400);
 
             var fingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                 System.Text.Encoding.UTF8.GetBytes($"{clientId}/{channelId}|{JsonSerializer.Serialize(patch, AutomationJson.Options)}")));
-            if (!idempotency.TryReserve(key, fingerprint))
+            var grant = denial.Authorized.Grant;
+            var operationId = key.ToString();
+            var response = await idempotency.ExecuteAsync(grant.GrantId, key, fingerprint, ExecutePatchAsync, context.RequestAborted);
+            if (response.AuditStatus is { } status)
             {
-                var prior = idempotency.GetFingerprint(key);
-                if (prior is not null && !string.Equals(prior, fingerprint, StringComparison.Ordinal))
-                    return AutomationJson.Error(AutomationErrors.Conflict, "该 Idempotency-Key 已用于不同的载荷。", 409);
-                if (prior is not null)
-                {
-                    context.Response.Headers[AutomationJson.OperationIdHeader] = key;
-                    context.Response.Headers[AutomationJson.AuditStatusHeader] = "recorded";
-                    return AutomationJson.Ok(new { channelId, replayed = true },
-                        auditStatus: "recorded", operationId: key);
-                }
-                idempotency.TryReserve(key, fingerprint);
+                context.Response.Headers[AutomationJson.OperationIdHeader] = operationId;
+                context.Response.Headers[AutomationJson.AuditStatusHeader] = status;
             }
+            return response.Result;
 
-            var existing = owner.Channels.Single(channel => channel.ChannelId == channelId);
-            var updated = new ChannelUpdateRequest(
-                patch.DisplayName ?? existing.DisplayName, patch.Enabled ?? existing.Enabled,
-                existing.ListenAddress, existing.ListenPort, existing.TargetHost, existing.TargetPort,
-                patch.MaxConnections ?? existing.MaxConnections,
-                patch.TargetConnectTimeoutSeconds ?? existing.TargetConnectTimeoutSeconds)
+            async Task<IdempotencyCache.Response> ExecutePatchAsync()
             {
-                TransportProtocol = existing.TransportProtocol,
-                AuthorizedClientsOnly = existing.AuthorizedClientsOnly,
-                EndToEndEncryptionEnabled = existing.EndToEndEncryptionEnabled,
-                PeerRoutingPolicy = existing.PeerRoutingPolicy,
-                AccessSecret = existing.AccessSecret,
-                SecurityGroupId = existing.SecurityGroupId,
-                Tags = patch.Tags ?? existing.Tags,
-                UdpIdleTimeoutSeconds = patch.UdpIdleTimeoutSeconds ?? existing.UdpIdleTimeoutSeconds
-            };
-
-            try
-            {
-                // 写前检查审计可用性（fail-closed）；实际成功记录在变更生效后落库，避免先记成功再失败。
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
                 try
                 {
-                    await tokens.EnsureAuditAvailableAsync(context.RequestAborted);
+                    await tokens.EnsureAuditAvailableAsync(deadline.Token);
+                    var (saved, push) = await editor.PatchChannelAsync(clientId, channelId, patch, deadline.Token);
+                    var auditStatus = "recorded";
+                    using var auditTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    try
+                    {
+                        await tokens.RequireAuditAsync(grant, "automation_change_applied", auditTimeout.Token,
+                            clientId: clientId, channelId: channelId);
+                    }
+                    catch (Exception exception) when (exception is AuditUnavailableException or OperationCanceledException)
+                    {
+                        auditStatus = "failed";
+                    }
+
+                    return new(AutomationJson.Ok(new
+                    {
+                        channelId = saved.ChannelId,
+                        displayName = saved.DisplayName,
+                        enabled = saved.Enabled,
+                        maxConnections = saved.MaxConnections,
+                        tags = saved.Tags,
+                        pushedToAgent = push.PushedToAgent,
+                        pushFailureReason = push.FailureReason
+                    }, auditStatus: auditStatus, operationId: operationId), auditStatus);
                 }
                 catch (AuditUnavailableException)
                 {
-                    idempotency.Release(key);
-                    return AutomationJson.Error(AutomationErrors.AuditUnavailable,
-                        "审计存储不可用；本次变更未执行。", 503, retryable: true);
+                    return new(AutomationJson.Error(AutomationErrors.AuditUnavailable, "审计存储不可用；本次变更未执行。", 503, retryable: true));
                 }
-
-                var (saved, push) = await editor.UpdateAsync(clientId, channelId, updated, context.RequestAborted);
-                var auditStatus = "recorded";
-                try
+                catch (ChannelPatchConflictException exception)
                 {
-                    await tokens.RequireAuditAsync(denial.Authorized.Grant, "automation_change_applied", context.RequestAborted,
-                        clientId: clientId, channelId: channelId);
+                    return new(AutomationJson.Error(AutomationErrors.Conflict, exception.Message, 409));
                 }
-                catch (AuditUnavailableException)
+                catch (ChannelUpdateException exception) when (exception.Message is "Channel was not found." or "Client was not found.")
                 {
-                    auditStatus = "failed";
+                    return new(AutomationJson.Error(AutomationErrors.NotFound, "通道不存在。", 404));
                 }
-
-                context.Response.Headers[AutomationJson.OperationIdHeader] = key;
-                context.Response.Headers[AutomationJson.AuditStatusHeader] = auditStatus;
-
-                return AutomationJson.Ok(new
+                catch (Exception exception) when (exception is ChannelUpdateException or ConfigurationException)
                 {
-                    channelId = saved.ChannelId,
-                    displayName = saved.DisplayName,
-                    enabled = saved.Enabled,
-                    maxConnections = saved.MaxConnections,
-                    tags = saved.Tags,
-                    pushedToAgent = push.PushedToAgent,
-                    pushFailureReason = push.FailureReason
-                }, auditStatus: auditStatus, operationId: key);
-            }
-            catch (Exception exception) when (exception is ChannelUpdateException or ConfigurationException)
-            {
-                idempotency.Release(key);
-                return AutomationJson.Error(AutomationErrors.ValidationFailed, exception.Message, 400);
+                    return new(AutomationJson.Error(AutomationErrors.ValidationFailed, exception.Message, 400));
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OperationCanceledException)
+                {
+                    return new(AutomationJson.Error(AutomationErrors.StorageUnavailable, "未能在期限内确认变更结果。", 503));
+                }
             }
         });
 
@@ -808,8 +782,6 @@ public static class AutomationEndpoints
 
     private sealed record PairingRequestBody(string? Subject, string? Platform, string? CliVersion, string[]? Scopes, string? DevicePublicKey);
     private sealed record TokenRequestBody(string? UserCode);
-    private sealed record PatchBody(string? DisplayName, bool? Enabled, int? MaxConnections, int? TargetConnectTimeoutSeconds,
-        int? UdpIdleTimeoutSeconds, string[]? Tags);
     private sealed record ChangeRequestBody(string? Type, JsonElement Target, JsonElement Payload, string? Reason);
 }
 
@@ -822,50 +794,61 @@ public sealed record AutomationRejectRequest(string? Reason);
 /// </summary>
 public sealed class IdempotencyCache
 {
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Fingerprint, DateTimeOffset At)> entries = new(StringComparer.Ordinal);
-    private static readonly TimeSpan Retention = TimeSpan.FromHours(24);
-    private const int MaxEntries = 10_000;
-    private long lastSweepTick = Environment.TickCount64;
+    internal sealed record Response(IResult Result, string? AuditStatus = null);
 
-    public bool TryReserve(string key, string fingerprint)
+    private sealed class Entry
     {
-        var now = DateTimeOffset.UtcNow;
-        var nowTick = Environment.TickCount64;
-        var lastSweep = Volatile.Read(ref lastSweepTick);
-        if (entries.Count >= MaxEntries || (nowTick - lastSweep >= 60_000 && Interlocked.CompareExchange(ref lastSweepTick, nowTick, lastSweep) == lastSweep))
+        public Entry(string fingerprint, Func<Task<Response>> action)
         {
-            Volatile.Write(ref lastSweepTick, nowTick);
-            foreach (var stale in entries.Where(pair => now - pair.Value.At > Retention).Select(pair => pair.Key).ToArray())
-                entries.TryRemove(stale, out _);
-            if (entries.Count >= MaxEntries)
+            Fingerprint = fingerprint;
+            Work = new Lazy<Task<Response>>(async () =>
             {
-                foreach (var oldest in entries.OrderBy(pair => pair.Value.At).Take(entries.Count - MaxEntries + 1).Select(pair => pair.Key).ToArray())
-                    entries.TryRemove(oldest, out _);
-            }
+                try { return await action(); }
+                finally { Volatile.Write(ref TerminalAt, Environment.TickCount64); }
+            });
         }
-        return entries.TryAdd(key, (fingerprint, now));
+
+        public string Fingerprint { get; }
+        public Lazy<Task<Response>> Work { get; }
+        public long TerminalAt;
     }
 
-    /// <summary>取该键首次登记的载荷指纹；不存在时返回 null。</summary>
-    public string? GetFingerprint(string key) =>
-        entries.TryGetValue(key, out var value) ? value.Fingerprint : null;
+    private readonly object gate = new();
+    private readonly Dictionary<(Guid GrantId, Guid Key), Entry> entries = [];
+    private const int MaxEntries = 10_000;
+    private const long RetentionMs = 24 * 60 * 60 * 1000;
+    private long nextSweep;
 
-    /// <summary>
-    /// 解除预留。执行失败时必须调用：否则该键被毒化到 24h 过期，
-    /// 客户端同键同载荷重试会命中 replayed 分支返回 200 假成功，而变更实际从未生效。
-    /// </summary>
-    public void Release(string key) => entries.TryRemove(key, out _);
-
-    /// <summary>
-    /// 判断某通道是否为自动化接入通道：目标为回环且端口等于 automation.port。
-    /// 这类通道禁止经自动化停用，否则 CLI 会当场断开。
-    /// </summary>
-    public bool IsAutomationChannel(ServerRuntime runtime, string clientId, string channelId)
+    internal async Task<Response> ExecuteAsync(Guid grantId, Guid key, string fingerprint, Func<Task<Response>> action,
+        CancellationToken cancellationToken)
     {
-        if (runtime.Configuration.Server.Automation is not { } automation) return false;
-        if (!runtime.Configuration.Clients.TryGetValue(clientId, out var client)) return false;
-        var channel = client.Channels.SingleOrDefault(item => item.ChannelId == channelId);
-        return channel is not null && channel.TargetPort == automation.Port &&
-               ConfigurationLoader.IsLoopbackOrUnspecifiedHost(channel.TargetHost);
+        Entry entry;
+        lock (gate)
+        {
+            var now = Environment.TickCount64;
+            if (now >= nextSweep)
+            {
+                foreach (var (id, candidate) in entries)
+                {
+                    var settled = Volatile.Read(ref candidate.TerminalAt);
+                    if (settled != 0 && now - settled >= RetentionMs) entries.Remove(id);
+                }
+                nextSweep = now + 60_000;
+            }
+            if (entries.TryGetValue((grantId, key), out var existing))
+            {
+                if (!string.Equals(existing.Fingerprint, fingerprint, StringComparison.Ordinal))
+                    return new(AutomationJson.Error(AutomationErrors.Conflict, "该 Idempotency-Key 已用于不同的载荷。", 409));
+                entry = existing;
+            }
+            else
+            {
+                if (entries.Count >= MaxEntries)
+                    return new(AutomationJson.Error(AutomationErrors.PendingCapacityExceeded, "幂等操作缓存已满。", 503, retryable: true));
+                entry = new Entry(fingerprint, action);
+                entries.Add((grantId, key), entry);
+            }
+        }
+        return await entry.Work.Value.WaitAsync(cancellationToken);
     }
 }

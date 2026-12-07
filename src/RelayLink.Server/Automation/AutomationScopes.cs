@@ -12,32 +12,23 @@ public static class AutomationScopes
 {
     public const string ServerRead = "server.read";
     public const string ClientsRead = "clients.read";
-    public const string ClientsWrite = "clients.write";
     public const string ChannelsRead = "channels.read";
     public const string ChannelsWrite = "channels.write";
     public const string MappingsRead = "mappings.read";
-    public const string MappingsWrite = "mappings.write";
-    public const string SecurityRead = "security.read";
-    public const string SecurityWrite = "security.write";
-    public const string AuditRead = "audit.read";
-    public const string HistoryRead = "history.read";
     public const string ChangesRead = "changes.read";
     public const string ChangesWrite = "changes.write";
-    public const string CredentialsDelete = "credentials.delete";
 
     public static readonly IReadOnlyList<string> All =
     [
-        ServerRead, ClientsRead, ClientsWrite, ChannelsRead, ChannelsWrite, MappingsRead, MappingsWrite,
-        SecurityRead, SecurityWrite, AuditRead, HistoryRead, ChangesRead, ChangesWrite, CredentialsDelete
+        ServerRead, ClientsRead, ChannelsRead, ChannelsWrite, MappingsRead, ChangesRead, ChangesWrite
     ];
 
     // 写 scope 隐含的读 scope 映射。
     private static readonly Dictionary<string, string[]> Implied = new(StringComparer.Ordinal)
     {
-        [ClientsWrite] = [ClientsRead],
+        ["clients.write"] = [ClientsRead], // Existing grants retain access to shipped reads.
         [ChannelsWrite] = [ChannelsRead],
-        [MappingsWrite] = [MappingsRead],
-        [SecurityWrite] = [SecurityRead],
+        ["mappings.write"] = [MappingsRead],
         [ChangesWrite] = [ChangesRead]
     };
 

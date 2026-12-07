@@ -1,5 +1,10 @@
 {
   "dashboardPort": 18081,
+  "peerDirect": {
+    "enabled": true,
+    "allowedCidrs": ["192.168.99.0/24", "fd00:1234::/64"],
+    "allowedPortRanges": ["20000-65535"]
+  },
   "update": {
     "enabled": true,
     "downloadDirectory": null,

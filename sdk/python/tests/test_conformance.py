@@ -213,12 +213,27 @@ class PythonSdkConformanceTests(unittest.TestCase):
             self.assertEqual(udp_entry.port, 20002)
             self.assertEqual(udp_entry.endpoint(), "[::1]:20002")
 
+            for profile in (None, ""):
+                with self.assertRaises(RelayLinkError) as ambiguous:
+                    discover_mapping("visited", "ch-dup", port, profile_id=profile)
+                self.assertEqual(ambiguous.exception.code, CONFIGURATION_DRIFT)
+                self.assertIn("profileId", str(ambiguous.exception))
             west_entry = discover_mapping("visited", "ch-dup", port, profile_id="west")
             self.assertEqual(west_entry.port, 22002)
 
             with self.assertRaises(RelayLinkError) as cm:
                 discover_mapping("visited", "missing", port)
             self.assertEqual(cm.exception.code, ENTRY_NOT_FOUND)
+
+            for entry in payload["servers"]:
+                for mapping in entry["mappings"]:
+                    if mapping["targetChannelId"] == "ch-dup":
+                        mapping["transportProtocol"] = "sctp"
+            state["raw"] = json.dumps(payload).encode("utf-8")
+            with self.assertRaises(RelayLinkError) as invalid:
+                discover_mapping("visited", "ch-dup", port)
+            self.assertEqual(invalid.exception.code, CONFIGURATION_DRIFT)
+            self.assertIn("transportProtocol", str(invalid.exception))
 
             state["raw"] = b"{not-json"
             with self.assertRaises(RelayLinkError) as cm:

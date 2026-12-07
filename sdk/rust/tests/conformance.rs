@@ -182,11 +182,16 @@ fn discovery_conformance_timeout_and_profile_disambiguation() {
                 }
             ]
         }"#;
-        for step in 0..4 {
+        let invalid = json.replace("\"transportProtocol\": \"tcp\"", "\"transportProtocol\": \"sctp\"");
+        for step in 0..6 {
             let Ok((mut conn, _)) = listener.accept() else { break };
             let mut req = [0u8; 512];
             let _ = conn.read(&mut req);
-            let body = if step < 3 { json } else { "{corrupt" };
+            let body = match step {
+                0..=3 => json,
+                4 => invalid.as_str(),
+                _ => "{corrupt",
+            };
             let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
             let _ = conn.write_all(resp.as_bytes());
         }
@@ -198,9 +203,15 @@ fn discovery_conformance_timeout_and_profile_disambiguation() {
     assert_eq!(udp.port, 20002);
     assert_eq!(udp.endpoint(), "[::1]:20002");
 
+    let ambiguous = discover_mapping_for_profile("v", "dup", port, Some("")).expect_err("profileId required");
+    assert_eq!(code_of(&ambiguous), CONFIGURATION_DRIFT);
+    assert!(ambiguous.message.contains("profileId"));
     let west = discover_mapping_for_profile("v", "dup", port, Some("west")).expect("discover west");
     assert_eq!(west.port, 22002);
 
     assert_eq!(code_of(&discover_mapping("v", "missing", port).expect_err("not found")), ENTRY_NOT_FOUND);
+    let invalid = discover_mapping("v", "dup", port).expect_err("invalid transport");
+    assert_eq!(code_of(&invalid), CONFIGURATION_DRIFT);
+    assert!(invalid.message.contains("transportProtocol"));
     assert_eq!(code_of(&discover_mapping("v", "u", port).expect_err("bad json")), CONFIGURATION_DRIFT);
 }

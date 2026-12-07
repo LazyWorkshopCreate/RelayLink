@@ -51,6 +51,8 @@ public sealed class AgentProcessRuntime(AgentProcessConfiguration configuration,
     {
         try
         {
+            AgentConfigurationMigrator.ProtectManagedBackup(path.Value);
+            AgentSecretFiles.RestrictFile(path.Value);
             foreach (var profile in current.Servers)
             {
                 var context = CreateContext(profile);
@@ -243,7 +245,7 @@ public sealed class AgentProcessRuntime(AgentProcessConfiguration configuration,
         var temporary = $"{fullPath}.{Guid.NewGuid():N}.tmp";
         try
         {
-            using (var stream = CreatePrivateFile(temporary))
+            using (var stream = AgentSecretFiles.CreateFile(temporary))
             {
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
@@ -255,29 +257,13 @@ public sealed class AgentProcessRuntime(AgentProcessConfiguration configuration,
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    private static FileStream CreatePrivateFile(string path)
-    {
-        if (OperatingSystem.IsWindows()) return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        return new FileStream(path, new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
-            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-        });
-    }
-
     private static string ReadVersion(string configurationPath) => Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(configurationPath)));
 
     private Context CreateContext(AgentServerProfile profile)
     {
         var server = AgentProcessConfigurationLoader.CreateRuntimeConfiguration(current, profile, path.Value);
         var stateDirectory = Path.GetDirectoryName(server.E2eIdentityPath)!;
-        var stateRoot = Path.GetDirectoryName(stateDirectory)!;
-        Directory.CreateDirectory(stateDirectory);
-        if (!OperatingSystem.IsWindows())
-        {
-            File.SetUnixFileMode(stateRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            File.SetUnixFileMode(stateDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        }
+        AgentSecretFiles.CreateProfileStateDirectory(stateDirectory);
         var status = new AgentStatus(server);
         var diagnostics = new AgentDiagnosticLog(server);
         var quota = new AgentConnectionQuota(profile.MaxConnections, profile.MaxPendingConnections);

@@ -27,18 +27,11 @@
 |---|---|
 | `server.read` | 健康、总览、版本 |
 | `clients.read` | 客户端列表 |
-| `clients.write` | 客户端受控写入（隐含 `clients.read`） |
 | `channels.read` | 通道列表 |
 | `channels.write` | 通道受控写入（隐含 `channels.read`） |
 | `mappings.read` | 访问映射列表 |
-| `mappings.write` | 映射受控写入（隐含 `mappings.read`） |
-| `security.read` | 安全组读取 |
-| `security.write` | 安全组写入（隐含 `security.read`） |
-| `audit.read` | 审计事件 |
-| `history.read` | 流量历史 |
 | `changes.read` | 变更申请读取 |
 | `changes.write` | 变更申请提交与撤销（隐含 `changes.read`） |
-| `credentials.delete` | 预留 scope，当前无对应端点；凭据写入与删除始终在管理页面完成 |
 
 ## 退出码
 

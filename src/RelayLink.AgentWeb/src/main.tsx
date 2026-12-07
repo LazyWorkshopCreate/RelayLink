@@ -38,6 +38,11 @@ type Channel = {
     transportProtocol?: "tcp" | "udp";
 };
 type Mapping = {
+    activePaths?: {
+        direct_quic: number;
+        direct_tcp: number;
+        relay: number;
+    } | null;
     endToEndEncryptionEnabled?: boolean | null;
     peerRoutingPolicy?: "relayOnly" | "preferDirect";
     mappingId: string;
@@ -927,6 +932,41 @@ function App() {
                                                                                 "preferDirect" &&
                                                                                 " · 优先直连"}
                                                                         </small>
+                                                                        {mapping.activePaths &&
+                                                                            Object.values(
+                                                                                mapping.activePaths,
+                                                                            ).some(
+                                                                                (
+                                                                                    count,
+                                                                                ) =>
+                                                                                    count >
+                                                                                    0,
+                                                                            ) && (
+                                                                                <small>
+                                                                                    QUIC
+                                                                                    直连{" "}
+                                                                                    {
+                                                                                        mapping
+                                                                                            .activePaths
+                                                                                            .direct_quic
+                                                                                    }{" "}
+                                                                                    ·
+                                                                                    TCP
+                                                                                    直连{" "}
+                                                                                    {
+                                                                                        mapping
+                                                                                            .activePaths
+                                                                                            .direct_tcp
+                                                                                    }{" "}
+                                                                                    ·
+                                                                                    中继{" "}
+                                                                                    {
+                                                                                        mapping
+                                                                                            .activePaths
+                                                                                            .relay
+                                                                                    }
+                                                                                </small>
+                                                                            )}
                                                                     </td>
                                                                     <td data-label="访问目标">
                                                                         {

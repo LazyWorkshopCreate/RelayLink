@@ -144,9 +144,9 @@ try
     builder.Services.AddSingleton<AutomationAdminService>();
     builder.Services.AddSingleton<AutomationChangeService>();
     builder.Services.AddSingleton<IdempotencyCache>();
-    // 启动恢复顺序：先占回尚未到期直连租约的配额并标记库态，再启动 AuditService 恢复其余未闭环事件，最后启动到期清理与监听器。
-    builder.Services.AddHostedService<DirectLeaseRecoveryService>();
+    // 先初始化审计表，再恢复直连租约配额，最后启动监听器。
     builder.Services.AddHostedService(sp => sp.GetRequiredService<AuditService>());
+    builder.Services.AddHostedService<DirectLeaseRecoveryService>();
     builder.Services.AddHostedService<DirectLeaseSettlementService>();
     builder.Services.AddHostedService<StunServerService>();
     if (automationListenerActive)
@@ -326,6 +326,7 @@ try
         bytesToCaller = snapshots.Sum(snapshot => snapshot.BytesToCaller),
         peerCiphertextToTarget = snapshots.Sum(snapshot => snapshot.PeerCiphertextToTarget),
         peerCiphertextToCaller = snapshots.Sum(snapshot => snapshot.PeerCiphertextToCaller),
+        peerDirectOpenedTotal = snapshots.Sum(snapshot => snapshot.PeerDirectOpenedTotal),
         peerDirectBytesToTarget = snapshots.Sum(snapshot => snapshot.PeerDirectBytesToTarget),
         peerDirectBytesToCaller = snapshots.Sum(snapshot => snapshot.PeerDirectBytesToCaller),
         tcpIdleTimeoutSeconds = runtime.Configuration.Server.Limits.TcpIdleTimeoutSeconds,
@@ -657,6 +658,7 @@ static IResult GetDashboardSnapshot(HttpRequest request, ServerRuntime runtime, 
         bytesToCaller = channelMetrics.Sum(snapshot => snapshot.BytesToCaller),
         peerCiphertextToTarget = channelMetrics.Sum(snapshot => snapshot.PeerCiphertextToTarget),
         peerCiphertextToCaller = channelMetrics.Sum(snapshot => snapshot.PeerCiphertextToCaller),
+        peerDirectOpenedTotal = channelMetrics.Sum(snapshot => snapshot.PeerDirectOpenedTotal),
         peerDirectBytesToTarget = channelMetrics.Sum(snapshot => snapshot.PeerDirectBytesToTarget),
         peerDirectBytesToCaller = channelMetrics.Sum(snapshot => snapshot.PeerDirectBytesToCaller),
         tcpIdleTimeoutSeconds = runtime.Configuration.Server.Limits.TcpIdleTimeoutSeconds,

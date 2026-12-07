@@ -26,6 +26,9 @@ export type Overview = {
     bytesToCaller: number;
     peerCiphertextToTarget: number;
     peerCiphertextToCaller: number;
+    peerDirectBytesToTarget?: number;
+    peerDirectBytesToCaller?: number;
+    peerDirectOpenedTotal?: number;
     tcpIdleTimeoutSeconds?: number;
     halfCloseDrainTimeoutSeconds?: number;
 };
@@ -76,6 +79,9 @@ export type Channel = {
     bytesToCaller: number;
     peerCiphertextToTarget: number;
     peerCiphertextToCaller: number;
+    peerDirectBytesToTarget?: number;
+    peerDirectBytesToCaller?: number;
+    peerDirectOpenedTotal?: number;
     targetLastResult?: string;
 };
 

@@ -58,7 +58,8 @@ public sealed class UpdateCheckService(UpdateConfiguration settings, SessionRegi
                 }
                 lock (gate)
                 {
-                    check = new(selection, StorageError is null ? "ready" : "error", StorageError, DateTimeOffset.UtcNow);
+                    var latestError = StorageError ?? selection.LatestError;
+                    check = new(selection, latestError is null ? "ready" : latestError == "rate_limited" ? "rate_limited" : "error", latestError, DateTimeOffset.UtcNow);
                     foreach (var key in assetErrors.Keys.Where(key => key.Version != selection.Latest?.Version).ToArray())
                         assetErrors.Remove(key);
                 }
@@ -67,7 +68,7 @@ public sealed class UpdateCheckService(UpdateConfiguration settings, SessionRegi
             catch (Exception exception) when (IsUpdateException(exception))
             {
                 var error = ErrorCodeFor(exception);
-                lock (gate) check = check with { State = error == "rate_limited" ? "rate_limited" : "error", Error = error, CheckedAt = DateTimeOffset.UtcNow };
+                lock (gate) check = check with { State = error == "rate_limited" ? "rate_limited" : "error", Error = error, CheckedAt = DateTimeOffset.UtcNow, SharedCheckFailed = true };
                 logger.LogWarning("Update check ended with {Code}.", error);
             }
             foreach (var session in sessions.Snapshot()) Push(session);
@@ -96,9 +97,10 @@ public sealed class UpdateCheckService(UpdateConfiguration settings, SessionRegi
             UpdateAssets.ForPlatform(target.Version, true, agent.RuntimeId, agent.DeploymentMode, agent.InstallKind);
         var asset = name is null || StorageError is not null ? null : target!.Assets.GetValueOrDefault(name);
         if (asset?.Size > UpdateAssets.AgentSizeLimit) asset = null;
+        var agentState = result.SharedCheckFailed ? result.State : selection?.AgentCheckState ?? result.State;
+        if (agentState == "ready" && asset is null) agentState = "asset_unavailable";
         return new UpdateStatusMessage(settings.Repository, Current, settings.AgentTargetPolicy,
-            StorageError ?? ((selection?.AgentCheckState is { } state && state != "ready") ? state :
-            result.State != "ready" ? result.State : asset is null ? "asset_unavailable" : "ready"),
+            StorageError ?? agentState,
             asset is null ? null : target?.Version, selection?.Latest?.Version, IsNewer(selection?.Latest?.Version),
             settings.AgentTargetPolicy == "latest" && target is not null && (IsDevelopment || IsNewer(target.Version)),
             asset?.Name, asset?.Size, asset?.Sha256, target?.Url, target?.PublishedAtUtc);
@@ -404,7 +406,16 @@ public sealed class UpdateCheckService(UpdateConfiguration settings, SessionRegi
         finally { if (file is null) fileDownloads.Release(); }
     }
 
+    private readonly SemaphoreSlim archiveVerificationGate = new(2, 2);
+
     private async Task<UpdateCacheStore.ReadLease?> OpenVerifiedAsync(UpdateCacheKey key, long size, CancellationToken cancellationToken)
+    {
+        await archiveVerificationGate.WaitAsync(cancellationToken);
+        try { return await VerifyOpenFileAsync(key, size, cancellationToken); }
+        finally { archiveVerificationGate.Release(); }
+    }
+
+    private async Task<UpdateCacheStore.ReadLease?> VerifyOpenFileAsync(UpdateCacheKey key, long size, CancellationToken cancellationToken)
     {
         var file = cache.TryOpen(key);
         if (file is null) return null;
@@ -441,7 +452,7 @@ public sealed class UpdateCheckService(UpdateConfiguration settings, SessionRegi
     };
 
     private sealed record AdminJob(Guid Id, string Owner, UpdateCacheKey Key, bool Own, CancellationTokenSource Cancellation);
-    private sealed record CheckResult(ReleaseSelection? Selection, string State, string? Error, DateTimeOffset? CheckedAt);
+    private sealed record CheckResult(ReleaseSelection? Selection, string State, string? Error, DateTimeOffset? CheckedAt, bool SharedCheckFailed = false);
 }
 
 internal sealed record ServerUpdateStatus(bool Enabled, string CurrentVersion, bool IsDevelopmentBuild, string RuntimeId,

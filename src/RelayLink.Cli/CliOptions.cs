@@ -1,8 +1,7 @@
 namespace RelayLink.Cli;
 
 /// <summary>
-/// 全局选项与命令定位。子命令专用的参数（--type/--payload/--tag 等）由各子命令
-/// 从 rest 里自行解析，不在这里吃掉——否则 changes submit 的参数会被全局解析吞掉。
+/// 解析全局选项，定位命令，并验证子命令参数的取值边界。
 /// </summary>
 public sealed class CliOptions
 {
@@ -58,6 +57,64 @@ public sealed class CliOptions
         ["--api-version"] = true
     };
 
+    private static readonly HashSet<string> SubValueOptions = new(StringComparer.Ordinal)
+    {
+        "--target", "--channel", "--display-name", "--enabled", "--max-connections", "--target-connect-timeout",
+        "--udp-idle-timeout", "--tag", "--tags", "--idempotency-key", "--type", "--payload", "--reason", "--host"
+    };
+
+    private static readonly HashSet<string> SubFlags = new(StringComparer.Ordinal) { "--reset" };
+
+    private static string OptionName(string token)
+    {
+        var separator = token.IndexOf('=');
+        return separator >= 0 ? token[..separator] : token;
+    }
+
+    private static bool TryReadValue(string[] args, string name, ref int index, out string? value)
+    {
+        var token = args[index];
+        if (token.Length > name.Length)
+        {
+            value = token[(name.Length + 1)..];
+            return true;
+        }
+        if (index + 1 < args.Length)
+        {
+            var next = OptionName(args[index + 1]);
+            if (!GlobalOptions.ContainsKey(next) && !SubValueOptions.Contains(next) && !SubFlags.Contains(next))
+            {
+                value = args[++index];
+                return true;
+            }
+        }
+        value = null;
+        return false;
+    }
+
+    public static IReadOnlyList<KeyValuePair<string, string>> ReadSubOptions(string[] args)
+    {
+        var options = new List<KeyValuePair<string, string>>();
+        for (var index = 0; index < args.Length; index++)
+        {
+            var token = args[index];
+            if (!token.StartsWith('-') || token.Length <= 1) continue;
+            var name = OptionName(token);
+            if (SubValueOptions.Contains(name))
+            {
+                if (!TryReadValue(args, name, ref index, out var value))
+                    throw new ArgumentException($"选项 {name} 缺少值。");
+                options.Add(new(name.TrimStart('-'), value!));
+            }
+            else if (SubFlags.Contains(name))
+            {
+                if (name != token) throw new ArgumentException($"选项 {name} 不接受值。");
+                options.Add(new(name.TrimStart('-'), "true"));
+            }
+        }
+        return options;
+    }
+
     public static bool TryParse(string[] args, out CliOptions options, out string? error)
     {
         options = new CliOptions();
@@ -74,30 +131,44 @@ public sealed class CliOptions
                 continue;
             }
 
-            // 未知选项不直接报错：子命令专用参数（--type/--payload/--tag 等）
-            // 由各子命令从 rest 里解析。全局选项照常处理，未知选项按位置参数放行。
-            if (!GlobalOptions.TryGetValue(argument, out var takesValue))
+            var name = OptionName(argument);
+            var optionIndex = index;
+            if (!GlobalOptions.TryGetValue(name, out var takesValue))
             {
+                if (SubFlags.Contains(name) && name != argument)
+                {
+                    error = $"选项 {name} 不接受值。";
+                    return false;
+                }
                 if (options.CommandIndex < 0) options.CommandIndex = index;
                 options.Positional.Add(argument);
+                if (SubValueOptions.Contains(name))
+                {
+                    if (!TryReadValue(args, name, ref index, out var subValue))
+                    {
+                        error = $"选项 {name} 缺少值。";
+                        return false;
+                    }
+                    if (index != optionIndex) options.Positional.Add(subValue!);
+                }
                 continue;
             }
 
-            options.GlobalOptionIndices.Add(index);
             string? value = null;
-            if (takesValue)
+            if (takesValue && !TryReadValue(args, name, ref index, out value))
             {
-                if (++index >= args.Length)
-                {
-                    error = $"选项 {argument} 缺少值。";
-                    return false;
-                }
-
-                value = args[index];
-                options.GlobalOptionIndices.Add(index);
+                error = $"选项 {name} 缺少值。";
+                return false;
             }
+            if (!takesValue && name != argument)
+            {
+                error = $"选项 {name} 不接受值。";
+                return false;
+            }
+            options.GlobalOptionIndices.Add(optionIndex);
+            options.GlobalOptionIndices.Add(index);
 
-            switch (argument)
+            switch (name)
             {
                 case "--profile": options.Profile = value; break;
                 case "--entry": options.Entry = value; break;

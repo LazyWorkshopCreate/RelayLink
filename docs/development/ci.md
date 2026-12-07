@@ -2,10 +2,10 @@
 
 文档 ID：DEV-003\
 状态：Active\
-版本：v1.17.0\
-更新日期：2026-11-28
+版本：v1.18.0\
+更新日期：2026-12-07
 
-流水线分为[日常校验](../../.github/workflows/ci.yml)、[tag 发行](../../.github/workflows/release.yml)和 [GitHub Pages 站点部署](../../.github/workflows/pages.yml)三部分。公开仓库和 tag 发行使用 GitHub-hosted runner 执行同一组检查。推送到 `main` 或提交 Pull Request 时，在 Linux 与 Windows 上检查服务端前端的类型、组件测试和格式，以及 Agent 前端的构建和格式，同时检查管理 Skill 与六语言 SDK，执行 .NET 单元和集成测试（包括 Agent 互访 TLS 测试）。同时在 GitHub 托管的 `macos-15-intel` 与 `macos-15` runner 上构建 Agent 前端，原生执行含互访 TLS 的集成测试，再发布并运行 `osx-x64`、`osx-arm64` Agent，检查 Mach-O 架构、配置、最小文件权限、launchd 启动与异常退出重启、只读状态页和端到端身份复用；测试脚本拒绝在非 GitHub-hosted runner 上操作系统目录。日常校验不创建 GitHub Release。.NET 测试自身仍会编译测试所需代码，但跳过前端的重复构建。
+流水线分为[日常校验](../../.github/workflows/ci.yml)、[tag 发行](../../.github/workflows/release.yml)和 [GitHub Pages 站点部署](../../.github/workflows/pages.yml)三部分。公开仓库和 tag 发行使用 GitHub-hosted runner 执行同一组检查。推送到 `main` 或提交 Pull Request 时，在 Linux 与 Windows 上检查服务端前端的类型、组件测试和格式，以及 Agent 前端的构建和格式，同时检查管理 Skill 与六语言 SDK，执行 .NET 单元和集成测试（包括 Agent 互访 TLS 测试）。同时在 GitHub 托管的 `macos-15-intel` 与 `macos-15` runner 上构建 Agent 前端，原生执行含互访 TLS 的集成测试，再发布并运行 `osx-x64`、`osx-arm64` Agent，检查 Mach-O 架构、配置、最小文件权限、隔离临时目录与独立服务标签/账号下的 launchd 启动与异常退出重启、只读状态页和端到端身份复用；测试脚本仅限在 macOS GitHub Actions runner 运行并在退出时清理临时账号、服务定义与目录。日常校验不创建 GitHub Release。.NET 测试自身仍会编译测试所需代码，但跳过前端的重复构建。
 
 只有推送 `v1.2.3` 或 `v1.2.3-rc.1` 形式的版本 tag 才会创建或更新 GitHub Release。工作流先检查同名的 `docs/releases/<tag>.md` 是否存在且非空，然后并行执行日常校验和各平台打包。发布需要两者全部成功。打包生成 Linux 和 Windows Server 自包含压缩包、Linux Agent 自包含压缩包、Windows Agent 自包含及框架依赖各一份程序压缩包和安装包，以及 macOS Intel 和 Apple Silicon Agent 自包含压缩包。
 

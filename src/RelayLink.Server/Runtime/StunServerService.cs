@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using RelayLink.Transport;
@@ -13,11 +12,11 @@ public sealed class StunServerService(ServerRuntime runtime, ILogger<StunServerS
 {
     private sealed class SourceWindow
     {
-        public readonly object Gate = new();
         public readonly Queue<long> PacketTicks = new();
     }
 
-    private readonly ConcurrentDictionary<IPAddress, SourceWindow> windows = new();
+    private readonly Dictionary<IPAddress, SourceWindow> windows = new();
+    private long nextSweep;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -59,16 +58,30 @@ public sealed class StunServerService(ServerRuntime runtime, ILogger<StunServerS
 
     private bool AllowSource(IPAddress sourceIp)
     {
-        if (windows.Count > 4096) windows.Clear();
-        var window = windows.GetOrAdd(sourceIp, _ => new SourceWindow());
         var now = Environment.TickCount64;
-        lock (window.Gate)
+        if (now >= nextSweep)
         {
-            while (window.PacketTicks.Count > 0 && now - window.PacketTicks.Peek() >= 10_000)
-                window.PacketTicks.Dequeue();
-            if (window.PacketTicks.Count >= 40) return false;
-            window.PacketTicks.Enqueue(now);
-            return true;
+            foreach (var (ip, source) in windows)
+            {
+                Trim(source, now);
+                if (source.PacketTicks.Count == 0) windows.Remove(ip);
+            }
+            nextSweep = now + 1_000;
         }
+        if (!windows.TryGetValue(sourceIp, out var window))
+        {
+            if (windows.Count >= 4096) return false;
+            windows.Add(sourceIp, window = new SourceWindow());
+        }
+        Trim(window, now);
+        if (window.PacketTicks.Count >= 40) return false;
+        window.PacketTicks.Enqueue(now);
+        return true;
+    }
+
+    private static void Trim(SourceWindow window, long now)
+    {
+        while (window.PacketTicks.TryPeek(out var timestamp) && now - timestamp >= 10_000)
+            window.PacketTicks.Dequeue();
     }
 }

@@ -121,6 +121,7 @@
 | [AI 自动化与 SDK 验证](testing/ai-automation-verification.md) | TST-014 | Active | 自动化管理面、CLI、skill 与六语言 SDK 验证记录及未验证项 |
 | [2026-11-25 代码审查](testing/code-review-2026-11-25.md) | TST-015 | Active | 全仓同步后代码审查、38 项发现及整改验证记录 |
 | [RDP 互访静置卡死排查与修复](testing/rdp-peer-idle-freeze-diagnosis.md) | TST-016 | Active | macOS 经互访通道 RDP 静置卡死的现场排查、根因分析与验证记录 |
+| [2026-12-06 代码审查](testing/code-review-2026-12-06.md) | TST-017 | Active | rc.18 全仓审查、25 项发现与整改验证记录 |
 
 ---
 

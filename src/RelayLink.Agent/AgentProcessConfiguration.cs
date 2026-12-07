@@ -148,12 +148,12 @@ public static class AgentProcessConfigurationLoader
     internal static void ValidateAgentPeerDirect(AgentPeerDirectConfiguration? direct)
     {
         if (direct is null) return;
-        foreach (var cidr in direct.AllowedCidrs)
+        foreach (var cidr in direct.AllowedCidrs ?? [])
         {
             if (string.IsNullOrWhiteSpace(cidr) || !System.Net.IPNetwork.TryParse(cidr, out _))
                 throw new AgentConfigurationException($"Invalid PeerDirect allowedCidr '{cidr}'.");
         }
-        foreach (var range in direct.AllowedPortRanges)
+        foreach (var range in direct.AllowedPortRanges ?? [])
         {
             if (!IsValidPortRange(range))
                 throw new AgentConfigurationException($"Invalid PeerDirect port range '{range}'.");

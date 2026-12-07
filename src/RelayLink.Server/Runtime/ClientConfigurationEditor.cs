@@ -36,7 +36,7 @@ public sealed class ClientConfigurationEditor(string serverConfigurationPath, Co
         finally { writeLock.Gate.Release(); }
     }
 
-    public async Task<(ClientConfiguration Client, AgentPushReport Push)> CreateAsync(ClientCreateRequest request, CancellationToken cancellationToken)
+    public async Task<(ClientConfiguration Client, AgentPushReport Push)> CreateAsync(ClientCreateRequest request, CancellationToken cancellationToken, Action? onCommitted = null)
     {
         var (client, push) = await ChangeAsync(current =>
     {
@@ -48,7 +48,7 @@ public sealed class ClientConfigurationEditor(string serverConfigurationPath, Co
             Tags = NormalizeTags(request.Tags)
         };
         return (new LoadedConfiguration(current.Server, current.Clients.Append(new KeyValuePair<string, ClientConfiguration>(client.ClientId, client)).ToDictionary()), client, true);
-    }, cancellationToken);
+    }, cancellationToken, onCommitted);
         return (client, push);
     }
 
@@ -63,7 +63,7 @@ public sealed class ClientConfigurationEditor(string serverConfigurationPath, Co
         return (client, push);
     }
 
-    public async Task DeleteAsync(string clientId, CancellationToken cancellationToken)
+    public async Task DeleteAsync(string clientId, CancellationToken cancellationToken, Action? onCommitted = null)
     {
         await writeLock.Gate.WaitAsync(cancellationToken);
         try
@@ -92,6 +92,7 @@ public sealed class ClientConfigurationEditor(string serverConfigurationPath, Co
                 throw;
             }
             runtime.ReplaceConfiguration(updated);
+            onCommitted?.Invoke();
             proxyListeners.RevokeClientConnections(clientId);
             peerRelays.RevokeClientConnections(clientId);
             if (sessions.TryGet(clientId, out var session) && session is not null) sessions.Remove(clientId, session.SessionId);
@@ -106,7 +107,7 @@ public sealed class ClientConfigurationEditor(string serverConfigurationPath, Co
         .Distinct(StringComparer.OrdinalIgnoreCase)
         .ToArray();
 
-    private async Task<(ClientConfiguration Client, AgentPushReport Push)> ChangeAsync(Func<LoadedConfiguration, (LoadedConfiguration Configuration, ClientConfiguration Client, bool IsNew)> change, CancellationToken cancellationToken)
+    private async Task<(ClientConfiguration Client, AgentPushReport Push)> ChangeAsync(Func<LoadedConfiguration, (LoadedConfiguration Configuration, ClientConfiguration Client, bool IsNew)> change, CancellationToken cancellationToken, Action? onCommitted = null)
     {
         await writeLock.Gate.WaitAsync(cancellationToken);
         try
@@ -129,6 +130,7 @@ public sealed class ClientConfigurationEditor(string serverConfigurationPath, Co
                 throw;
             }
             runtime.ReplaceConfiguration(updated);
+            onCommitted?.Invoke();
             if (!client.Enabled)
             {
                 proxyListeners.RevokeClientConnections(client.ClientId);

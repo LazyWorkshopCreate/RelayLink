@@ -53,5 +53,6 @@ public enum FrameType : byte
     PeerDirectCancelAck = 49,
     PeerDirectLeaseRenew = 50,
     PeerDirectRevoke = 51,
-    PeerDirectClosed = 52
+    PeerDirectClosed = 52,
+    PeerDirectLeaseAck = 53
 }

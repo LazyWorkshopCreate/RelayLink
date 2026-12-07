@@ -8,6 +8,22 @@ namespace RelayLink.UnitTests;
 public sealed class SecretFilePermissionTests
 {
     [Fact]
+    public void A_protected_service_modify_acl_is_usable_without_rewriting_it()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var identity = WindowsIdentity.GetCurrent();
+        var security = new FileSecurity();
+        security.SetAccessRuleProtection(true, false);
+        Assert.False(SecretFilePermissions.HasProtectedWindowsAccess(security));
+        security.AddAccessRule(new FileSystemAccessRule(identity.User!, FileSystemRights.Modify, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null), FileSystemRights.FullControl, AccessControlType.Allow));
+        Assert.True(SecretFilePermissions.HasProtectedWindowsAccess(security));
+        security.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null), FileSystemRights.Read, AccessControlType.Allow));
+        Assert.False(SecretFilePermissions.HasProtectedWindowsAccess(security));
+    }
+
+    [Fact]
     public async Task Written_secret_file_is_owner_only_and_a_loose_file_is_reported()
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS()) return;

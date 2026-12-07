@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -14,6 +17,8 @@ public static class AgentConfigurationMigrator
     {
         var fullPath = Path.GetFullPath(path);
         var directory = Path.GetDirectoryName(fullPath)!;
+        var backupPath = fullPath + ".legacy";
+        ProtectManagedBackup(fullPath);
         using var document = ReadDocument(fullPath);
         if (IsNewFormat(document.RootElement))
         {
@@ -27,12 +32,14 @@ public static class AgentConfigurationMigrator
         using (var parsed = JsonDocument.Parse(newJson)) AgentProcessConfigurationLoader.Parse(parsed.RootElement);
 
         var stateDirectory = Path.Combine(directory, "state", "primary");
-        CreateProtectedDirectory(stateDirectory);
-        PrepareState(legacy.E2eIdentityPath, Path.Combine(stateDirectory, "identity.pfx"), isIdentity: true);
+        AgentSecretFiles.CreateProfileStateDirectory(stateDirectory);
+        var identityPath = Path.Combine(stateDirectory, "identity.pfx");
+        AgentSecretFiles.ValidateIdentityPath(identityPath);
+        PrepareState(legacy.E2eIdentityPath, identityPath, isIdentity: true);
         checkpoint?.Invoke(MigrationStage.IdentityPrepared);
         PrepareState(legacy.PortStatePath, Path.Combine(stateDirectory, "ports.json"), isIdentity: false);
         checkpoint?.Invoke(MigrationStage.PortsPrepared);
-        PrepareProtectedCopy(fullPath, fullPath + ".legacy");
+        PrepareProtectedCopy(fullPath, backupPath);
         checkpoint?.Invoke(MigrationStage.BackupPrepared);
         AtomicWrite(fullPath, newJson, overwrite: true);
         checkpoint?.Invoke(MigrationStage.ConfigurationCommitted);
@@ -155,36 +162,84 @@ public static class AgentConfigurationMigrator
 
     private static void PrepareProtectedCopy(string sourcePath, string backupPath)
     {
-        var source = File.ReadAllBytes(sourcePath);
-        if (File.Exists(backupPath))
+        if (ValidateBackupPath(backupPath))
         {
-            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(source), SHA256.HashData(File.ReadAllBytes(backupPath))))
+            RestrictExistingBackup(backupPath);
+            if (!CryptographicOperations.FixedTimeEquals(SHA256.HashData(File.ReadAllBytes(sourcePath)),
+                    SHA256.HashData(File.ReadAllBytes(backupPath))))
                 throw new AgentConfigurationException("Protected legacy configuration backup differs from current input.");
             return;
         }
-        AtomicWrite(backupPath, source, overwrite: false);
+        AtomicWrite(backupPath, File.ReadAllBytes(sourcePath), overwrite: false);
     }
 
-    private static void CreateProtectedDirectory(string path)
+    internal static void ProtectManagedBackup(string configurationPath)
     {
-        var parent = Path.GetDirectoryName(path)!;
-        Directory.CreateDirectory(parent);
-        Directory.CreateDirectory(path);
-        if (!OperatingSystem.IsWindows())
+        var path = Path.GetFullPath(configurationPath) + ".legacy";
+        if (ValidateBackupPath(path)) RestrictExistingBackup(path);
+    }
+
+    private static bool ValidateBackupPath(string path)
+    {
+        var file = new FileInfo(path);
+        for (FileSystemInfo? entry = file; entry is not null;
+             entry = entry is FileInfo item ? item.Directory : ((DirectoryInfo)entry).Parent)
         {
-            File.SetUnixFileMode(parent, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            if (OperatingSystem.IsMacOS() && entry.FullName is "/var" or "/tmp" or "/etc" &&
+                entry.ResolveLinkTarget(false)?.FullName == "/private" + entry.FullName)
+                continue;
+            if (entry.LinkTarget is not null || entry.Exists && (entry.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new AgentConfigurationException("Legacy backup path contains a symbolic link or reparse point.");
+        }
+        if (Directory.Exists(path)) throw new AgentConfigurationException("Legacy backup path is a directory.");
+        if (!file.Exists) return false;
+        if (OperatingSystem.IsWindows()) RejectWindowsHardLink(path);
+        return true;
+    }
+
+    private static void RestrictExistingBackup(string path)
+    {
+        if (OperatingSystem.IsWindows()) AgentSecretFiles.RestrictFile(path);
+        else if (!AgentSecretFiles.HasSafeUnixFileMode(path))
+        {
+            // Replace the directory entry instead of changing permissions on a possibly shared inode.
+            using var source = File.OpenRead(path);
+            AtomicWrite(path, file => source.CopyTo(file), overwrite: true);
         }
     }
 
-    private static void AtomicWrite(string path, byte[] content, bool overwrite)
+    [SupportedOSPlatform("windows")]
+    private static void RejectWindowsHardLink(string path)
+    {
+        using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (!GetFileInformationByHandle(handle, out var information))
+            throw new AgentConfigurationException("Could not verify the legacy backup file identity.");
+        if (information.LinkCount != 1)
+            throw new AgentConfigurationException("Legacy backup path is hard-linked.");
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 52)]
+    private struct WindowsFileInformation
+    {
+        [FieldOffset(40)]
+        public uint LinkCount;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out WindowsFileInformation information);
+
+    private static void AtomicWrite(string path, byte[] content, bool overwrite) =>
+        AtomicWrite(path, file => file.Write(content), overwrite);
+
+    private static void AtomicWrite(string path, Action<FileStream> write, bool overwrite)
     {
         var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            using (var file = CreateProtectedFile(temporary))
+            using (var file = AgentSecretFiles.CreateFile(temporary))
             {
-                file.Write(content);
+                write(file);
                 file.Flush(flushToDisk: true);
             }
             if (overwrite) AgentPortAllocator.ReplacePortStateFile(temporary, path);
@@ -193,18 +248,6 @@ public static class AgentConfigurationMigrator
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
     }
 
-    private static FileStream CreateProtectedFile(string path)
-    {
-        // On Windows the service account inherits access from the protected
-        // configuration directory even when an administrator runs migration.
-        if (OperatingSystem.IsWindows())
-            return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        return new FileStream(path, new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
-            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite
-        });
-    }
 }
 
 internal enum MigrationStage { IdentityPrepared, PortsPrepared, BackupPrepared, ConfigurationCommitted }

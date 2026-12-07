@@ -120,6 +120,7 @@ See also the dedicated [Requirements Index](requirements/README.md).
 | [AI Automation & SDK Verification](testing/ai-automation-verification.md) | TST-014 | Active | Automation management plane, CLI, skill, and six-language SDK verification plus gaps |
 | [Code Review (2026-11-25)](testing/code-review-2026-11-25.md) | TST-015 | Active | Full-repo code review, 38 findings, and remediation verification records |
 | [RDP Peer Idle Freeze Diagnosis & Fix](testing/rdp-peer-idle-freeze-diagnosis.md) | TST-016 | Active | Field investigation, root cause analysis, fix, and verification for macOS RDP idle freezes |
+| [Code Review (2026-12-06)](testing/code-review-2026-12-06.md) | TST-017 | Active | Full rc.18 review, 25 findings, and remediation verification records |
 
 ---
 

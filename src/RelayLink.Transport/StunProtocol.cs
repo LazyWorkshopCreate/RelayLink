@@ -40,6 +40,7 @@ public static class StunProtocol
         var cookie = BinaryPrimitives.ReadUInt32BigEndian(packet.Slice(4, 4));
         if (type != BindingRequest || cookie != MagicCookie || HeaderLength + length != packet.Length)
             return false;
+        if (!TryReadAttributes(packet, response: false, out _)) return false;
         transactionId = packet.Slice(8, 12).ToArray();
         return true;
     }
@@ -91,28 +92,36 @@ public static class StunProtocol
         if (!packet.Slice(8, 12).SequenceEqual(expectedTxId))
             return false;
 
+        return TryReadAttributes(packet, response: true, out mappedEndPoint) && mappedEndPoint is not null;
+    }
+
+    private static bool TryReadAttributes(ReadOnlySpan<byte> packet, bool response, out IPEndPoint? mappedEndPoint)
+    {
+        mappedEndPoint = null;
         var offset = HeaderLength;
+        IPEndPoint? xorMapped = null;
         IPEndPoint? fallbackMapped = null;
-        while (offset + 4 <= packet.Length)
+        while (offset < packet.Length)
         {
+            if (packet.Length - offset < 4) return false;
             var attrType = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset, 2));
             var attrLen = BinaryPrimitives.ReadUInt16BigEndian(packet.Slice(offset + 2, 2));
             offset += 4;
-            if (offset + attrLen > packet.Length) return false;
-            var value = packet.Slice(offset, attrLen);
-            if (attrType == AttrXorMappedAddress && TryDecodeAddress(value, xor: true, packet.Slice(4, 16), out var ep))
-            {
-                mappedEndPoint = ep;
-                return true;
-            }
-            if (attrType == AttrMappedAddress && TryDecodeAddress(value, xor: false, default, out var plainEp))
-                fallbackMapped ??= plainEp;
-
             var padded = (attrLen + 3) & ~3;
+            if (padded > packet.Length - offset) return false;
+            if (attrType < 0x8000)
+            {
+                if (!response || attrType is not (AttrXorMappedAddress or AttrMappedAddress)) return false;
+                var xor = attrType == AttrXorMappedAddress;
+                if (!TryDecodeAddress(packet.Slice(offset, attrLen), xor, packet.Slice(4, 16), out var endpoint))
+                    return false;
+                if (xor) xorMapped ??= endpoint;
+                else fallbackMapped ??= endpoint;
+            }
             offset += padded;
         }
-        mappedEndPoint = fallbackMapped;
-        return mappedEndPoint is not null;
+        mappedEndPoint = xorMapped ?? fallbackMapped;
+        return true;
     }
 
     private static bool TryDecodeAddress(ReadOnlySpan<byte> value, bool xor, ReadOnlySpan<byte> xorMask, out IPEndPoint? endpoint)
@@ -159,7 +168,9 @@ public static class StunUdpClient
             while (!deadline.IsCancellationRequested)
             {
                 var received = await boundSocket.ReceiveAsync(deadline.Token);
-                if (StunProtocol.TryParseBindingSuccessResponse(received.Buffer, txId, out var mapped))
+                if (received.RemoteEndPoint.Port == stunServer.Port &&
+                    PeerProbePolicy.NormalizeIp(received.RemoteEndPoint.Address).Equals(PeerProbePolicy.NormalizeIp(stunServer.Address)) &&
+                    StunProtocol.TryParseBindingSuccessResponse(received.Buffer, txId, out var mapped))
                     return mapped;
             }
         }

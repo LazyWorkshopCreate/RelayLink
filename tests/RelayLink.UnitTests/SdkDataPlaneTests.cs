@@ -8,6 +8,24 @@ namespace RelayLink.UnitTests;
 
 public sealed class SdkDataPlaneTests
 {
+    [Fact]
+    public void Cli_uses_the_same_value_rules_for_globals_subcommands_and_repeated_tags()
+    {
+        Assert.False(RelayLink.Cli.CliOptions.TryParse(["channels", "patch", "--display-name"], out _, out var missing));
+        Assert.Contains("--display-name", missing);
+        Assert.False(RelayLink.Cli.CliOptions.TryParse(["auth", "trust", "--reset=false"], out _, out var flagError));
+        Assert.Contains("--reset", flagError);
+        Assert.True(RelayLink.Cli.CliOptions.TryParse(["auth", "trust", "--reset"], out _, out _));
+        Assert.Equal(new KeyValuePair<string, string>("reset", "true"),
+            Assert.Single(RelayLink.Cli.CliOptions.ReadSubOptions(["--reset"])));
+        Assert.False(RelayLink.Cli.CliOptions.TryParse(["channels", "patch", "--tag", "--json"], out _, out _));
+        var args = new[] { "--profile=-fixture", "channels", "patch", "--tag", "-value", "--tag=--wait" };
+        Assert.True(RelayLink.Cli.CliOptions.TryParse(args, out var options, out _));
+        Assert.Equal("-fixture", options.Profile);
+        Assert.False(options.Wait);
+        Assert.Equal(new[] { "-value", "--wait" }, RelayLink.Cli.CliOptions.ReadSubOptions(args[3..]).Select(option => option.Value));
+    }
+
     private sealed record ConformanceCase(string Id, JsonElement Input, JsonElement Expect);
 
     private static Dictionary<string, ConformanceCase> LoadCases()
@@ -187,11 +205,19 @@ public sealed class SdkDataPlaneTests
             Assert.Equal(20002, udp.Port);
             Assert.Equal("[::1]:20002", udp.ToEndpointString());
 
+            var ambiguous = await Assert.ThrowsAsync<RelayLinkException>(() => EntryDiscovery.DiscoverMappingAsync(port, "v", "dup", string.Empty));
+            Assert.Equal(RelayLinkErrorCodes.ConfigurationDrift, ambiguous.Code);
+            Assert.Contains("profileId", ambiguous.Message);
             var west = await EntryDiscovery.DiscoverMappingAsync(port, "v", "dup", "west");
             Assert.Equal(22002, west.Port);
 
             var missingEx = await Assert.ThrowsAsync<RelayLinkException>(() => EntryDiscovery.DiscoverMappingAsync(port, "v", "none"));
             Assert.Equal(RelayLinkErrorCodes.EntryNotFound, missingEx.Code);
+
+            json = json.Replace("\"transportProtocol\": \"tcp\"", "\"transportProtocol\": \"sctp\"");
+            var invalid = await Assert.ThrowsAsync<RelayLinkException>(() => EntryDiscovery.DiscoverMappingAsync(port, "v", "dup"));
+            Assert.Equal(RelayLinkErrorCodes.ConfigurationDrift, invalid.Code);
+            Assert.Contains("transportProtocol", invalid.Message);
 
             json = "{corrupt";
             var driftEx = await Assert.ThrowsAsync<RelayLinkException>(() => EntryDiscovery.DiscoverMappingAsync(port, "v", "u"));

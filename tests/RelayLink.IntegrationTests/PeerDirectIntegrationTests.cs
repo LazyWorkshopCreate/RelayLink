@@ -1,5 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Quic;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -17,27 +19,45 @@ namespace RelayLink.IntegrationTests;
 
 public sealed class PeerDirectIntegrationTests
 {
+    public sealed class QuicFactAttribute : FactAttribute
+    {
+        public QuicFactAttribute()
+        {
+#if PEER_TLS_TESTS
+            if (!PeerQuicDirectTransport.IsSupported) Skip = "QUIC is unavailable on this host.";
+#else
+            Skip = "Opt in on a TLS-capable host with -p:EnablePeerTlsTests=true.";
+#endif
+        }
+    }
+
+    public sealed class QuicTheoryAttribute : TheoryAttribute
+    {
+        public QuicTheoryAttribute() => Skip = new QuicFactAttribute().Skip;
+    }
+
+    [QuicTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task Prefer_direct_quic_routes_tcp_and_udp(bool udp) =>
+        VerifyPreferredRouteAsync(encryption: true, udp, allowDirect: true);
+
 #if PEER_TLS_TESTS
     [Theory]
 #else
     [Theory(Skip = "Opt in on a TLS-capable host with -p:EnablePeerTlsTests=true.")]
 #endif
-    [InlineData(true, false, true)]
-    [InlineData(true, false, false)]
-    [InlineData(true, true, true)]
-    [InlineData(true, true, false)]
     [InlineData(false, false, true)]
     [InlineData(false, false, false)]
     [InlineData(false, true, true)]
     [InlineData(false, true, false)]
-    public async Task Prefer_direct_matrix_covers_quic_ice_tcp_udp_and_same_mode_fallback(
-        bool encryption,
-        bool udp,
-        bool allowDirect)
-    {
-        if (encryption && allowDirect && !PeerQuicDirectTransport.IsSupported)
-            return;
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    public Task Prefer_direct_routes_plaintext_and_same_mode_fallback(bool encryption, bool udp, bool allowDirect) =>
+        VerifyPreferredRouteAsync(encryption, udp, allowDirect);
 
+    private static async Task VerifyPreferredRouteAsync(bool encryption, bool udp, bool allowDirect)
+    {
         using var fixture = new DirectFixture();
         await fixture.StartAsync(encryption: encryption, udp: udp, allowDirect: allowDirect);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
@@ -96,82 +116,156 @@ public sealed class PeerDirectIntegrationTests
         }
     }
 
-#if PEER_TLS_TESTS
-    [Fact]
-#else
-    [Fact(Skip = "Opt in on a TLS-capable host with -p:EnablePeerTlsTests=true.")]
-#endif
-    public async Task Auth_failure_in_direct_quic_and_plaintext_tcp_throws_auth_without_fallback()
+    [QuicFact]
+    public async Task Quic_internal_adapter_can_connect_over_native_ipv6_loopback()
     {
-        if (!PeerQuicDirectTransport.IsSupported) return;
+        if (!Socket.OSSupportsIPv6 || !(OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())) return;
+        using var dir = new TestDirectory("relaylink-direct-quic-ipv6-loopback-");
+        using var identity = AgentIdentity.LoadOrCreate(Path.Combine(dir.Path, "target.pfx"), "target");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var loopback = PeerQuicDirectTransport.LoopbackFor(IPAddress.IPv6Loopback);
+        Assert.Equal(IPAddress.IPv6Loopback, loopback);
+        using var adapter = new UdpClient(new IPEndPoint(loopback, 0));
+        Assert.Equal(AddressFamily.InterNetworkV6, adapter.Client.AddressFamily);
+        SslApplicationProtocol alpn = new("relaylink-test");
+        var serverOptions = new QuicServerConnectionOptions
+        {
+            DefaultCloseErrorCode = 0,
+            DefaultStreamErrorCode = 0,
+            ServerAuthenticationOptions = new() { ApplicationProtocols = [alpn], ServerCertificate = identity.Certificate }
+        };
+        var connectionOptions = ValueTask.FromResult(serverOptions);
+        await using var listener = await QuicListener.ListenAsync(new QuicListenerOptions
+        {
+            ListenEndPoint = new IPEndPoint(loopback, 0),
+            ApplicationProtocols = [alpn],
+            ConnectionOptionsCallback = (_, _, _) => connectionOptions
+        }, deadline.Token);
+        var accepting = listener.AcceptConnectionAsync(deadline.Token).AsTask();
+        await using var caller = await QuicConnection.ConnectAsync(new QuicClientConnectionOptions
+        {
+            LocalEndPoint = new IPEndPoint(loopback, 0),
+            RemoteEndPoint = listener.LocalEndPoint,
+            DefaultCloseErrorCode = 0,
+            DefaultStreamErrorCode = 0,
+            ClientAuthenticationOptions = new()
+            {
+                ApplicationProtocols = [alpn],
+                RemoteCertificateValidationCallback = (_, certificate, _, _) => certificate is not null &&
+                    certificate.GetCertHashString(HashAlgorithmName.SHA256) == identity.Certificate.GetCertHashString(HashAlgorithmName.SHA256)
+            }
+        }, deadline.Token);
+        await using var target = await accepting;
+        Assert.Equal(loopback, ((IPEndPoint)target.RemoteEndPoint).Address);
+    }
 
+    [QuicFact]
+    public async Task Quic_direct_rejects_a_different_pinned_certificate()
+    {
         using var dir = new TestDirectory("relaylink-direct-authfail-");
-        using var targetIdentity = AgentIdentity.LoadOrCreate(Path.Combine(dir.Path, "target.pfx"), "target");
-        using var wrongIdentity = AgentIdentity.LoadOrCreate(Path.Combine(dir.Path, "wrong.pfx"), "wrong");
+        using var expected = AgentIdentity.LoadOrCreate(Path.Combine(dir.Path, "target.pfx"), "target");
+        using var presented = AgentIdentity.LoadOrCreate(Path.Combine(dir.Path, "wrong.pfx"), "wrong");
         var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        var wrongSecret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        var bindKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        var wrongBindKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
         var challenge = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
-        var ips = PeerCandidateGatherer.GetLocalHostAddresses();
-        if (ips.Count == 0 || (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux() && !OperatingSystem.IsMacOS())) return;
-
-        var cidrs = ips.Select(ip => $"{ip}/32").ToArray();
-        var policy = new PeerProbePolicy(cidrs, ["1024-65535"]);
+        var policy = new PeerProbePolicy(PeerCandidateGatherer.GetLocalHostAddresses().Select(HostCidr));
         var budget = new PeerProbeBudgetTracker(60, 8, 30, 4);
-        var binding = new PeerRelayBinding(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
-            "caller", "target", "map", "ch", "tcp", true);
+        var binding = CreateBinding(encrypted: true);
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         using var callerUdp = PeerQuicDirectTransport.CreateExternalUdpSocket();
         using var targetUdp = PeerQuicDirectTransport.CreateExternalUdpSocket();
-        var cCand = await PeerQuicDirectTransport.GatherUdpCandidatesAsync(callerUdp, null, null, 3000, deadline.Token);
-        var tCand = await PeerQuicDirectTransport.GatherUdpCandidatesAsync(targetUdp, null, null, 3000, deadline.Token);
-
+        var callerCandidates = await PeerQuicDirectTransport.GatherUdpCandidatesAsync(callerUdp, null, null, 3000, deadline.Token);
+        var targetCandidates = await PeerQuicDirectTransport.GatherUdpCandidatesAsync(targetUdp, null, null, 3000, deadline.Token);
         if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
         {
             var targetTask = PeerQuicDirectTransport.AcceptTargetAsync(
-                targetUdp, Task.FromResult(tCand.Count > 0 ? cCand : []), binding, 1, secret, challenge,
-                wrongIdentity.Certificate, policy, budget, 4000, deadline.Token);
+                targetUdp, Task.FromResult(callerCandidates), binding, 1, secret, challenge,
+                presented.Certificate, policy, budget, 4000, deadline.Token);
             var callerTask = PeerQuicDirectTransport.ConnectCallerAsync(
-                callerUdp, Task.FromResult(tCand), binding, 1, secret, challenge,
-                targetIdentity.Fingerprint, policy, budget, 4000, deadline.Token);
+                callerUdp, Task.FromResult(targetCandidates), binding, 1, secret, challenge,
+                expected.Fingerprint, policy, budget, 4000, deadline.Token);
 
-            await Assert.ThrowsAsync<PeerDirectAuthException>(() => callerTask);
-            try { await targetTask; } catch { }
-        }
-
-        // Plaintext ICE-TCP wrong ephemeralBindKey throws PeerDirectAuthException
-        var plainBinding = binding with { AttemptId = Guid.NewGuid(), EndToEndEncryptionEnabled = false };
-        var tcpListener = new TcpListener(IPAddress.Any, 0);
-        tcpListener.Start();
-        try
-        {
-            var listenPort = ((IPEndPoint)tcpListener.LocalEndpoint).Port;
-            var tcpTargets = PeerPlainTcpDirectTransport.GatherTcpCandidates(listenPort);
-            var acceptTcp = PeerPlainTcpDirectTransport.AcceptTargetAsync(
-                tcpListener, plainBinding, 1, secret, bindKey, challenge, 4, 4000, deadline.Token);
-            var connectTcp = PeerPlainTcpDirectTransport.ConnectCallerAsync(
-                Task.FromResult(tcpTargets), plainBinding, 1, secret, wrongBindKey, challenge, policy, budget, 4000, deadline.Token);
-
-            await Assert.ThrowsAsync<PeerDirectAuthException>(() => connectTcp);
-            try { await acceptTcp; } catch { }
-        }
-        finally
-        {
-            tcpListener.Stop();
+            try { await Assert.ThrowsAsync<PeerDirectAuthException>(() => callerTask); }
+            finally { await ((Task)targetTask).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing); }
         }
     }
 
 #if PEER_TLS_TESTS
-    [Fact]
+    [Theory]
 #else
-    [Fact(Skip = "Opt in on a TLS-capable host with -p:EnablePeerTlsTests=true.")]
+    [Theory(Skip = "Opt in on a TLS-capable host with -p:EnablePeerTlsTests=true.")]
 #endif
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Plain_direct_accepts_authenticated_peer_despite_another_pending_socket(bool wrongKey)
+    {
+        var address = PeerCandidateGatherer.GetLocalHostAddresses().First();
+        await VerifyPlainDirectAsync(address, wrongKey);
+    }
+
+    public sealed class NativeIpv6FactAttribute : FactAttribute
+    {
+        public NativeIpv6FactAttribute()
+        {
+            if (!PeerCandidateGatherer.GetLocalHostAddresses().Any(ip => ip.AddressFamily == AddressFamily.InterNetworkV6))
+                Skip = "No routable, unscoped IPv6 address is assigned to this host.";
+        }
+    }
+
+    [NativeIpv6Fact]
+    public Task Plain_direct_over_native_ipv6() =>
+        VerifyPlainDirectAsync(PeerCandidateGatherer.GetLocalHostAddresses()
+            .First(ip => ip.AddressFamily == AddressFamily.InterNetworkV6), wrongKey: false);
+
+    private static async Task VerifyPlainDirectAsync(IPAddress address, bool wrongKey)
+    {
+        var secret = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var challenge = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var policy = new PeerProbePolicy([HostCidr(address)]);
+        var budget = new PeerProbeBudgetTracker(60, 8, 30, 4);
+        var binding = CreateBinding(encrypted: false);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        using var listener = new TcpListener(address, 0);
+        listener.Start();
+        var endpoint = (IPEndPoint)listener.LocalEndpoint;
+        using var pending = new TcpClient(address.AddressFamily);
+        await pending.ConnectAsync(address, endpoint.Port, deadline.Token);
+        using var pendingSecond = new TcpClient(address.AddressFamily);
+        await pendingSecond.ConnectAsync(address, endpoint.Port, deadline.Token);
+
+        using var idleListener = new TcpListener(IPAddress.Loopback, 0);
+        idleListener.Start();
+        var accept = PeerPlainTcpDirectTransport.AcceptTargetAsync(
+            [idleListener, listener], binding, 1, secret, key, challenge, policy, 2, 4000, deadline.Token, directAuthV2: true);
+        var connect = PeerPlainTcpDirectTransport.ConnectCallerAsync(
+            Task.FromResult<IReadOnlyList<PeerDirectCandidate>>([new(address.ToString(), endpoint.Port, "host", "tcp")]),
+            binding, 1, secret, wrongKey ? challenge : key, challenge, policy, budget, 4000, deadline.Token, directAuthV2: true);
+        if (wrongKey)
+        {
+            await Assert.ThrowsAsync<PeerDirectAuthException>(() => connect);
+            await deadline.CancelAsync();
+            await ((Task)accept).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            return;
+        }
+
+        await using var caller = await connect;
+        await using var target = await accept;
+        Assert.Equal(caller.HandshakeId, target.HandshakeId);
+        await caller.Stream.WriteAsync(new byte[] { 42 }, deadline.Token);
+        var payload = new byte[1];
+        await target.Stream.ReadExactlyAsync(payload, deadline.Token);
+        Assert.Equal(42, payload[0]);
+    }
+
+    private static PeerRelayBinding CreateBinding(bool encrypted) =>
+        new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "caller", "target", "map", "ch", "tcp", encrypted);
+
+    private static string HostCidr(IPAddress ip) => $"{ip}/{(ip.AddressFamily == AddressFamily.InterNetworkV6 ? 128 : 32)}";
+
+    [QuicFact]
     public async Task Server_restart_preserves_direct_lease_quota_until_conservative_expiry()
     {
-        if (!PeerQuicDirectTransport.IsSupported) return;
-
         using var fixture = new DirectFixture();
         await fixture.StartAsync(
             encryption: true,
@@ -231,15 +325,9 @@ public sealed class PeerDirectIntegrationTests
         Assert.Equal(1, closeCount);
     }
 
-#if PEER_TLS_TESTS
-    [Fact]
-#else
-    [Fact(Skip = "Opt in on a TLS-capable host with -p:EnablePeerTlsTests=true.")]
-#endif
+    [QuicFact]
     public async Task Admin_disconnect_revokes_active_direct_connection_immediately()
     {
-        if (!PeerQuicDirectTransport.IsSupported) return;
-
         using var fixture = new DirectFixture();
         await fixture.StartAsync(encryption: true, udp: false, allowDirect: true);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
@@ -332,7 +420,7 @@ public sealed class PeerDirectIntegrationTests
 
             var hostIps = PeerCandidateGatherer.GetLocalHostAddresses();
             Assert.NotEmpty(hostIps);
-            var allowedCidrs = allowDirect ? hostIps.Select(ip => $"{ip}/32").ToArray() : Array.Empty<string>();
+            var allowedCidrs = allowDirect ? hostIps.Select(HostCidr).ToArray() : Array.Empty<string>();
             var primaryIp = hostIps[0].ToString();
 
             var clientMax = Math.Min(30, maxGlobalConnections);

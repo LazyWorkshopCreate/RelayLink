@@ -19,6 +19,7 @@
 
 `install-server-service.ps1` 的行为与权限要求如下：
 
+- 安装时校验服务端数据目录及各级祖先，再为受管配置、私钥、数据库与客户端目录设置受保护 ACL。默认目录为 `C:\ProgramData\RelayLink`。如果该目录也部署了 Agent，将 Server 的配置和敏感数据放在专用目录（例如 `C:\ProgramData\RelayLink\Server`），并通过 `-DataDirectory` 指定。
 - 先执行静态配置检查（`--check-config`），再创建自动启动的 Windows Service（默认服务账号 `NT AUTHORITY\LocalService`，可通过 `-ServiceAccount` 显式调整），并启用失败恢复与非崩溃失败恢复（`failureflag 1`）。
 - 注册或启动阶段失败时自动回滚并删除新建服务；若同名服务已存在，脚本会直接停止并要求管理员显式处理，避免意外覆盖运行中的服务。
 - 服务账号必须能够读取 `server.json`、读写 `clients` 与 SQLite/日志目录、绑定配置中的控制/数据/业务/自动化与仪表盘端口，并读取控制 TLS 证书私钥。

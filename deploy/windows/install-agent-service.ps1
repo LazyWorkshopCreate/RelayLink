@@ -27,6 +27,16 @@ $installationDirectory = Split-Path -Parent $resolvedExecutable
 $migratorExecutable = Join-Path (Split-Path -Parent $resolvedExecutable) 'RelayLink.Agent.ConfigMigrator.exe'
 $resolvedDataDirectory = [IO.Path]::GetFullPath($DataDirectory)
 $installedConfiguration = Join-Path $resolvedDataDirectory 'agent.json'
+$serviceAccount = 'NT AUTHORITY\LocalService'
+$serviceSid = [Security.Principal.SecurityIdentifier]::new('S-1-5-19')
+for ($path = $installedConfiguration; $path; $path = [IO.Path]::GetDirectoryName($path)) {
+    try { $entry = Get-Item -LiteralPath $path -Force -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { continue }
+    if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType -eq 'HardLink' -or
+        $entry.PSIsContainer -ne ($path -ne $installedConfiguration)) {
+        throw "Unexpected link or path type in the managed Agent configuration path: $path"
+    }
+}
 $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($Mode -eq 'Install' -and $existingService) { throw "Service '$ServiceName' already exists. Choose an explicit upgrade mode." }
 if ($Mode -ne 'Install' -and -not $existingService) { throw "Service '$ServiceName' does not exist." }
@@ -46,10 +56,68 @@ function Set-AgentServiceExecutable {
     $result = Invoke-CimMethod -InputObject $registered -MethodName Change -Arguments @{ PathName = $binaryPath }
     if ($result.ReturnValue -ne 0) { throw "Could not update the Agent service executable (Win32_Service.Change return code $($result.ReturnValue))." }
 }
+function Get-UnlinkedAgentEntry([string]$Path, [bool]$Directory) {
+    try { $entry = Get-Item -LiteralPath $Path -Force -ErrorAction Stop }
+    catch [Management.Automation.ItemNotFoundException] { return }
+    if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $entry.LinkType -eq 'HardLink' -or
+        $entry.PSIsContainer -ne $Directory) {
+        throw "Unexpected link or path type in the managed Agent data directory: $Path"
+    }
+    return $entry
+}
+
+function Set-ProtectedAgentAcl([IO.FileSystemInfo]$Entry, [Security.Principal.SecurityIdentifier]$ServiceSid) {
+    $administrators = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+    $acl = if ($Entry.PSIsContainer) { [Security.AccessControl.DirectorySecurity]::new() }
+           else { [Security.AccessControl.FileSecurity]::new() }
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritance = if ($Entry.PSIsContainer) { [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit' }
+                   else { [Security.AccessControl.InheritanceFlags]::None }
+    foreach ($sid in @($administrators, $system, $ServiceSid)) {
+        $rights = if ($sid -eq $ServiceSid) { 'Modify' } else { 'FullControl' }
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, $rights, $inheritance, 'None', 'Allow'))
+    }
+
+    & icacls.exe $Entry.FullName /setowner '*S-1-5-32-544' | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        & takeown.exe /F $Entry.FullName /A | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not normalize ownership of managed Agent data: $($Entry.FullName)" }
+    }
+    Set-Acl -LiteralPath $Entry.FullName -AclObject $acl
+}
+
+function Protect-ManagedAgentData([string]$Root, [Security.Principal.SecurityIdentifier]$ServiceSid, [switch]$RootOnly) {
+    $rootEntry = Get-UnlinkedAgentEntry $Root $true
+    if (-not $rootEntry) { throw "Managed Agent data directory is missing: $Root" }
+    $entries = [Collections.Generic.List[IO.FileSystemInfo]]::new()
+    $entries.Add($rootEntry)
+    if (-not $RootOnly) {
+        foreach ($name in @('agent.json', 'agent.json.legacy')) {
+            $file = Get-UnlinkedAgentEntry (Join-Path $Root $name) $false
+            if ($file) { $entries.Add($file) }
+        }
+        $state = Get-UnlinkedAgentEntry (Join-Path $Root 'state') $true
+        if ($state) {
+            $firstState = $entries.Count
+            $entries.Add($state)
+            for ($index = $firstState; $index -lt $entries.Count; $index++) {
+                $entry = $entries[$index]
+                if ($entry.PSIsContainer) {
+                    foreach ($child in Get-ChildItem -LiteralPath $entry.FullName -Force) {
+                        $entries.Add((Get-UnlinkedAgentEntry $child.FullName $child.PSIsContainer))
+                    }
+                }
+            }
+        }
+    }
+    foreach ($entry in $entries) { Set-ProtectedAgentAcl $entry $ServiceSid }
+}
+
 if ($Mode -eq 'Update') {
     if (-not (Test-Path -LiteralPath $installedConfiguration -PathType Leaf)) { throw 'Installed Agent configuration is missing.' }
     if (-not (Test-Path -LiteralPath $migratorExecutable -PathType Leaf)) { throw 'Agent configuration migrator is missing.' }
-    $legacyConfiguration = Get-Content -LiteralPath $installedConfiguration -Raw | ConvertFrom-Json
+    $legacyConfiguration = Get-Content -LiteralPath $installedConfiguration -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($null -eq $legacyConfiguration.servers) {
         $legacyClientId = [string]$legacyConfiguration.clientId
         if ($legacyClientId -notmatch '^[a-z0-9][a-z0-9_-]{0,63}$') { throw 'Legacy Agent client ID is invalid.' }
@@ -86,9 +154,7 @@ if ($Mode -eq 'Update') {
     }
     & $resolvedExecutable --config $installedConfiguration --check-config
     if ($LASTEXITCODE -ne 0) { throw 'Installed Agent configuration validation failed after update.' }
-    # The local management page replaces agent.json when profiles change.
-    & icacls.exe $installedConfiguration /grant:r '*S-1-5-19:M' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not grant Agent service configuration write access.' }
+    Protect-ManagedAgentData $resolvedDataDirectory $serviceSid
     Set-AgentServiceExecutable
     Start-Service -Name $ServiceName
     return
@@ -99,7 +165,7 @@ if ([IO.Path]::GetExtension($resolvedConfiguration) -ne '.json') { throw 'Select
 & $resolvedExecutable --config $resolvedConfiguration --check-config
 if ($LASTEXITCODE -ne 0) { throw 'Agent configuration validation failed.' }
 
-$configuration = Get-Content -LiteralPath $resolvedConfiguration -Raw | ConvertFrom-Json
+$configuration = Get-Content -LiteralPath $resolvedConfiguration -Raw -Encoding UTF8 | ConvertFrom-Json
 $configurationBytes = [IO.File]::ReadAllBytes($resolvedConfiguration)
 $dashboardPort = if ($null -eq $configuration.dashboardPort) { 18081 } else { [int]$configuration.dashboardPort }
 . (Join-Path $PSScriptRoot 'agent-monitor-shortcut.ps1')
@@ -197,17 +263,10 @@ if ($Mode -eq 'Reconfigure') {
     }
 }
 New-Item -ItemType Directory -Path $resolvedDataDirectory -Force | Out-Null
-# Each server profile keeps its identity and port state under state/<profileId>/.
-& icacls.exe $resolvedDataDirectory /reset | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Could not reset the Agent data directory permissions.' }
-& icacls.exe $resolvedDataDirectory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Could not secure the Agent data directory.' }
-
+# Protect the directory before writing configuration credentials.
+Protect-ManagedAgentData $resolvedDataDirectory $serviceSid -RootOnly
 [IO.File]::WriteAllBytes($installedConfiguration, $configurationBytes)
-& icacls.exe $installedConfiguration /reset | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Could not reset the Agent configuration permissions.' }
-& icacls.exe $installedConfiguration /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-19:M' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw 'Could not secure the Agent configuration.' }
+Protect-ManagedAgentData $resolvedDataDirectory $serviceSid
 & $resolvedExecutable --config $installedConfiguration --check-config
 if ($LASTEXITCODE -ne 0) { throw 'Installed Agent configuration validation failed.' }
 
@@ -222,7 +281,7 @@ try {
             ErrorControl = [uint32]1
             StartMode = 'Automatic'
             DesktopInteract = $false
-            StartName = 'NT AUTHORITY\LocalService'
+            StartName = $serviceAccount
         }
         if ($createResult.ReturnValue -ne 0) {
             throw "Could not create the Agent service (Win32_Service.Create return code $($createResult.ReturnValue))."

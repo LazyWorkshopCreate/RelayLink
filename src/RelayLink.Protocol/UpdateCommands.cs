@@ -159,8 +159,47 @@ public static class UpdateCommands
             """;
         if (platform.InstallKind == "windows-installer")
         {
+            var backup = $$"""
+                $backup = Join-Path {{stageRoot}} ('RelayLink-Backup-' + (Get-Date -Format 'yyyyMMdd-HHmmssfff') + '-' + [guid]::NewGuid().ToString('N'))
+                New-PrivateUpdateDirectory $backup
+                function Copy-UpgradeBackup([string]$source, [string]$destination) {
+                    try {
+                        if (-not (Test-Path -LiteralPath $source -ErrorAction Stop)) { return }
+                        $item = Get-Item -LiteralPath $source -Force -ErrorAction Stop
+                        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "备份路径含重解析点：$source" }
+                        if ($item -is [IO.DirectoryInfo]) {
+                            New-PrivateUpdateDirectory $destination
+                            foreach ($child in Get-ChildItem -LiteralPath $source -Force) {
+                                Copy-UpgradeBackup $child.FullName (Join-Path $destination $child.Name)
+                            }
+                        } else {
+                            Copy-Item -LiteralPath $source -Destination $destination -ErrorAction Stop
+                        }
+                    } catch {
+                        if ([IO.Path]::GetFileName($source) -ieq 'identity.pfx' -and
+                            ($_.Exception -is [UnauthorizedAccessException] -or $_.CategoryInfo.Category -eq 'PermissionDenied')) {
+                            Write-Warning "未能读取由服务账号持有的 $source，安装器会保留原状态。"
+                            return
+                        }
+                        throw
+                    }
+                }
+                $sources = @({{string.Join(", ", paths.Select(Ps))}})
+                for ($i = 0; $i -lt $sources.Count; $i++) {
+                    $source = $sources[$i]
+                    for ($parent = [IO.Path]::GetDirectoryName($source); $parent; $parent = [IO.Path]::GetDirectoryName($parent)) {
+                        if ((Test-Path -LiteralPath $parent) -and ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                            throw "备份路径含重解析点：$parent"
+                        }
+                    }
+                    $slot = Join-Path $backup ([string]$i)
+                    New-PrivateUpdateDirectory $slot
+                    Copy-UpgradeBackup $source (Join-Path $slot ([IO.Path]::GetFileName($source)))
+                }
+                Write-Host "配置和可读状态已备份到 $backup"
+                """;
             var notes = "安装日志位于 ProgramData\\RelayLink\\Agent\\installer-logs。若安装失败，请保留暂存文件并检查日志。";
-            string Run(string options) => warning + backupCheck + "\n" + staging + "\n$p = Start-Process -FilePath $stagedAsset -ArgumentList " +
+            string Run(string options) => warning + staging + "\n" + backup + "\n$p = Start-Process -FilePath $stagedAsset -ArgumentList " +
                 options + " -Wait -PassThru\nif ($p.ExitCode -ne 0) { throw \"Installer exit code $($p.ExitCode)\" }\n" +
                 "Remove-Item -LiteralPath $stage -Recurse -Force";
             return [new("交互安装", "powershell", Run("@('/MODE=update')"), notes),

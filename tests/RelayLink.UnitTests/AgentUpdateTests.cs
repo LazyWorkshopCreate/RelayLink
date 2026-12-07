@@ -25,7 +25,7 @@ public sealed class AgentUpdateTests
     public async Task LocalWriteSessionDownloadsThroughRealControlAndDataConnections(string scenario)
     {
         var stalled = scenario == "stalled";
-        using var tokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(stalled ? 80 : 25));
+        using var tokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var token = tokenSource.Token;
         using var scratch = new TestDirectory(secureAncestry: true);
         using var control = new TcpListener(IPAddress.Loopback, 0);
@@ -47,7 +47,8 @@ public sealed class AgentUpdateTests
         };
         var configPath = new AgentConfigurationPath(Path.Combine(scratch.Path, "agent.json"));
         await File.WriteAllTextAsync(configPath.Value, JsonSerializer.Serialize(config, new JsonSerializerOptions(JsonSerializerDefaults.Web)), token);
-        var coordinator = new AgentUpdateCoordinator(config, configPath, NullLogger<AgentUpdateCoordinator>.Instance);
+        var coordinator = new AgentUpdateCoordinator(config, configPath, NullLogger<AgentUpdateCoordinator>.Instance,
+            downloadReadIdleTimeout: TimeSpan.FromSeconds(1));
         var install = Path.Combine(scratch.Path, "install");
         UpdateFilePermissions.PrepareDirectory(install);
         await File.WriteAllBytesAsync(Path.Combine(install, "agent"), [1, 2], token);
@@ -79,7 +80,6 @@ public sealed class AgentUpdateTests
             Assert.Equal(HttpStatusCode.Forbidden, await PostAsync("/api/v2/admin/updates/check", null, client.BaseAddress!.GetLeftPart(UriPartial.Authority), null));
             Assert.Equal(HttpStatusCode.Accepted, await PostAsync("/api/v2/admin/updates/check", csrf, client.BaseAddress!.GetLeftPart(UriPartial.Authority), null));
             Assert.Equal(HttpStatusCode.BadRequest, await PostAsync(downloadUrl, csrf, client.BaseAddress!.GetLeftPart(UriPartial.Authority), new { }));
-            var started = Stopwatch.GetTimestamp();
             Assert.Equal(HttpStatusCode.Accepted, await PostAsync(downloadUrl, csrf, client.BaseAddress!.GetLeftPart(UriPartial.Authority),
                 new { confirmInsecureTransport = UpdateAssets.InsecureConfirmation }));
             await EventuallyAsync(() => coordinator.Snapshot().Download is { State: "ready" } or { LastError: not null }, token);
@@ -88,7 +88,6 @@ public sealed class AgentUpdateTests
             if (scenario != "valid")
             {
                 Assert.Equal(stalled ? "download_interrupted_or_timed_out" : "asset_hash_mismatch", snapshot.Download.LastError);
-                if (stalled) Assert.True(Stopwatch.GetElapsedTime(started) >= TimeSpan.FromSeconds(59));
                 Assert.Equal("idle", snapshot.Download.State);
                 Assert.Equal(HttpStatusCode.NotFound, file.StatusCode);
                 Assert.Empty(snapshot.Commands);

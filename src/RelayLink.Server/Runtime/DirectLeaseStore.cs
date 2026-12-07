@@ -1,5 +1,4 @@
 using Microsoft.Data.Sqlite;
-using RelayLink.Server.Configuration;
 
 namespace RelayLink.Server.Runtime;
 
@@ -13,8 +12,7 @@ public sealed record RecoveredDirectLease(
     bool Encrypted,
     long MaxLeaseMs,
     long GrantedAtMs,
-    long ExpiresAtMs,
-    bool ExpiredWhileDown);
+    long RecoveryDeadlineMs);
 
 /// <summary>
 /// Persists active peer direct connection lease occupancy in SQLite before first-lease grant
@@ -23,7 +21,7 @@ public sealed record RecoveredDirectLease(
 public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseStore> logger)
 {
     public const long SafetyMarginMs = 2_000;
-    private readonly SemaphoreSlim gate = new(1, 1);
+    private readonly SemaphoreSlim gate = runtime.AuditWriteLock;
     private string FilePath => runtime.Configuration.Server.Audit!.FilePath;
 
     public async Task<IReadOnlyList<RecoveredDirectLease>> InitializeAndRecoverAsync(CancellationToken cancellationToken)
@@ -35,14 +33,14 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
             await EnsureSchemaAsync(connection, cancellationToken);
 
             var rows = new List<RecoveredDirectLease>();
-            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var nowMs = Environment.TickCount64;
             await using (var select = connection.CreateCommand())
             {
                 select.CommandText = """
                     SELECT connection_id, caller_client_id, target_client_id, channel_id, mapping_id,
-                           direct_mode, encrypted, max_lease_ms, granted_at_utc, expires_at_utc
+                           direct_mode, encrypted, max_lease_ms, granted_at_utc
                     FROM direct_lease_occupancy
-                    WHERE state IN ('active', 'awaiting_lease_expiry')
+                    WHERE state IN ('active', 'awaiting_lease_expiry', 'expired_on_restart')
                       AND server_instance_id <> $instance;
                     """;
                 select.Parameters.AddWithValue("$instance", runtime.InstanceId.ToString());
@@ -50,11 +48,8 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
                 while (await reader.ReadAsync(cancellationToken))
                 {
                     var granted = reader.GetInt64(8);
-                    var expires = reader.GetInt64(9);
                     var maxLeaseMs = reader.GetInt64(7);
-                    // Cap remaining expiry conservatively by max_lease_ms + margin from now/grant.
-                    var conservativeExpiry = Math.Min(expires + SafetyMarginMs, nowMs + maxLeaseMs + SafetyMarginMs);
-                    var expired = nowMs >= expires + SafetyMarginMs;
+                    var conservativeExpiry = nowMs + maxLeaseMs + SafetyMarginMs;
                     rows.Add(new RecoveredDirectLease(
                         Guid.Parse(reader.GetString(0)),
                         reader.GetString(1),
@@ -65,8 +60,7 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
                         reader.GetInt32(6) != 0,
                         maxLeaseMs,
                         granted,
-                        conservativeExpiry,
-                        expired));
+                        conservativeExpiry));
                 }
             }
 
@@ -75,15 +69,10 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
                 await using var mark = connection.CreateCommand();
                 mark.CommandText = """
                     UPDATE direct_lease_occupancy
-                    SET state = CASE
-                        WHEN expires_at_utc + $margin <= $now THEN 'expired_on_restart'
-                        ELSE 'awaiting_lease_expiry'
-                    END
-                    WHERE state IN ('active', 'awaiting_lease_expiry')
+                    SET state = 'awaiting_lease_expiry'
+                    WHERE state IN ('active', 'awaiting_lease_expiry', 'expired_on_restart')
                       AND server_instance_id <> $instance;
                     """;
-                mark.Parameters.AddWithValue("$margin", SafetyMarginMs);
-                mark.Parameters.AddWithValue("$now", nowMs);
                 mark.Parameters.AddWithValue("$instance", runtime.InstanceId.ToString());
                 await mark.ExecuteNonQueryAsync(cancellationToken);
                 logger.LogWarning("Recovered {Count} unresolved peer direct lease records on startup.", rows.Count);
@@ -108,15 +97,22 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
         string directMode,
         bool encrypted,
         long maxLeaseMs,
+        AuditEvent opening,
         CancellationToken cancellationToken)
     {
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        await gate.WaitAsync(cancellationToken);
+        if (!await runtime.AuditAdmission.WaitAsync(0, cancellationToken))
+            throw new AuditUnavailableException("Audit writer capacity exceeded.");
+        var writerHeld = false;
         try
         {
+            await gate.WaitAsync(cancellationToken);
+            writerHeld = true;
+            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             await using var connection = await OpenAsync(cancellationToken);
             await EnsureSchemaAsync(connection, cancellationToken);
+            await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
             await using var cmd = connection.CreateCommand();
+            cmd.Transaction = transaction;
             cmd.CommandText = """
                 INSERT INTO direct_lease_occupancy (
                     connection_id, server_instance_id, caller_client_id, target_client_id, channel_id, mapping_id,
@@ -124,10 +120,7 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
                     granted_at_utc, expires_at_utc, state, last_bytes_to_target, last_bytes_to_caller, last_report_seq)
                 VALUES ($conn, $instance, $caller, $target, $channel, $mapping,
                         $callerSess, $targetSess, $mode, $enc, $maxLease,
-                        $granted, $expires, 'active', 0, 0, 0)
-                ON CONFLICT(connection_id) DO UPDATE SET
-                    expires_at_utc = excluded.expires_at_utc,
-                    state = 'active';
+                        $granted, $expires, 'active', 0, 0, -1);
                 """;
             cmd.Parameters.AddWithValue("$conn", connectionId.ToString());
             cmd.Parameters.AddWithValue("$instance", runtime.InstanceId.ToString());
@@ -143,10 +136,17 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
             cmd.Parameters.AddWithValue("$granted", nowMs);
             cmd.Parameters.AddWithValue("$expires", nowMs + maxLeaseMs);
             await cmd.ExecuteNonQueryAsync(cancellationToken);
+            await AuditService.InsertAsync(connection, transaction, opening, runtime.InstanceId, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch (Exception exception) when (exception is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            throw new AuditUnavailableException("Could not commit the direct opening audit and lease.", exception);
         }
         finally
         {
-            gate.Release();
+            if (writerHeld) gate.Release();
+            runtime.AuditAdmission.Release();
         }
     }
 
@@ -185,8 +185,8 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
             if (state != "active")
                 return (false, 0, 0);
 
-            var nextTarget = Math.Max(prevTarget, Math.Max(0, bytesToTarget));
-            var nextCaller = Math.Max(prevCaller, Math.Max(0, bytesToCaller));
+            var nextTarget = reportSeq > prevSeq ? Math.Max(prevTarget, bytesToTarget) : prevTarget;
+            var nextCaller = reportSeq > prevSeq ? Math.Max(prevCaller, bytesToCaller) : prevCaller;
             var nextSeq = Math.Max(prevSeq, reportSeq);
             var deltaTarget = reportSeq > prevSeq ? nextTarget - prevTarget : 0;
             var deltaCaller = reportSeq > prevSeq ? nextCaller - prevCaller : 0;
@@ -196,7 +196,7 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
                 update.Transaction = tx;
                 update.CommandText = """
                     UPDATE direct_lease_occupancy
-                    SET expires_at_utc = $expires,
+                    SET expires_at_utc = MAX(expires_at_utc, $expires),
                         last_bytes_to_target = $bTarget,
                         last_bytes_to_caller = $bCaller,
                         last_report_seq = $seq
@@ -224,6 +224,7 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
         long bytesToTarget,
         long bytesToCaller,
         long reportSeq,
+        AuditEvent closing,
         CancellationToken cancellationToken)
     {
         await gate.WaitAsync(cancellationToken);
@@ -238,7 +239,7 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
             await using (var select = connection.CreateCommand())
             {
                 select.Transaction = tx;
-                select.CommandText = "SELECT last_bytes_to_target, last_bytes_to_caller, last_report_seq FROM direct_lease_occupancy WHERE connection_id = $conn;";
+                select.CommandText = "SELECT last_bytes_to_target, last_bytes_to_caller, last_report_seq FROM direct_lease_occupancy WHERE connection_id = $conn AND state <> 'closed';";
                 select.Parameters.AddWithValue("$conn", connectionId.ToString());
                 await using var reader = await select.ExecuteReaderAsync(cancellationToken);
                 if (await reader.ReadAsync(cancellationToken))
@@ -253,8 +254,8 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
             if (!found)
                 return (0, 0, Math.Max(0, bytesToTarget), Math.Max(0, bytesToCaller));
 
-            var nextTarget = Math.Max(prevTarget, Math.Max(0, bytesToTarget));
-            var nextCaller = Math.Max(prevCaller, Math.Max(0, bytesToCaller));
+            var nextTarget = reportSeq > prevSeq ? Math.Max(prevTarget, bytesToTarget) : prevTarget;
+            var nextCaller = reportSeq > prevSeq ? Math.Max(prevCaller, bytesToCaller) : prevCaller;
             var nextSeq = Math.Max(prevSeq, reportSeq);
             var deltaTarget = reportSeq >= prevSeq ? nextTarget - prevTarget : 0;
             var deltaCaller = reportSeq >= prevSeq ? nextCaller - prevCaller : 0;
@@ -264,12 +265,13 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
                 update.Transaction = tx;
                 update.CommandText = """
                     UPDATE direct_lease_occupancy
-                    SET state = 'closed',
+                    SET state = 'closed', expires_at_utc = $closedAt,
                         last_bytes_to_target = $bTarget,
                         last_bytes_to_caller = $bCaller,
                         last_report_seq = $seq
                     WHERE connection_id = $conn;
                     """;
+                update.Parameters.AddWithValue("$closedAt", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 update.Parameters.AddWithValue("$bTarget", nextTarget);
                 update.Parameters.AddWithValue("$bCaller", nextCaller);
                 update.Parameters.AddWithValue("$seq", nextSeq);
@@ -277,26 +279,10 @@ public sealed class DirectLeaseStore(ServerRuntime runtime, ILogger<DirectLeaseS
                 await update.ExecuteNonQueryAsync(cancellationToken);
             }
 
+            await AuditService.InsertAsync(connection, tx,
+                closing with { BytesToTarget = nextTarget, BytesToCaller = nextCaller }, runtime.InstanceId, cancellationToken);
             await tx.CommitAsync(cancellationToken);
             return (deltaTarget, deltaCaller, nextTarget, nextCaller);
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    public async Task MarkRecoveredSettledAsync(Guid connectionId, CancellationToken cancellationToken)
-    {
-        await gate.WaitAsync(cancellationToken);
-        try
-        {
-            await using var connection = await OpenAsync(cancellationToken);
-            await EnsureSchemaAsync(connection, cancellationToken);
-            await using var cmd = connection.CreateCommand();
-            cmd.CommandText = "UPDATE direct_lease_occupancy SET state = 'closed' WHERE connection_id = $conn;";
-            cmd.Parameters.AddWithValue("$conn", connectionId.ToString());
-            await cmd.ExecuteNonQueryAsync(cancellationToken);
         }
         finally
         {

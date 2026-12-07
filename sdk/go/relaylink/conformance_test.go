@@ -274,10 +274,25 @@ func TestDiscovery_SupportsUdpDisabledSkipProfileAndDrift(t *testing.T) {
 	}
 
 	var rlErr *RelayLinkError
+	if _, err := DiscoverMapping("v", "dup", port); !errorsAs(err, &rlErr) || rlErr.Code != ConfigurationDrift {
+		t.Fatalf("expected configuration_drift for ambiguous entry, got %v", err)
+	}
 	if _, err := DiscoverMapping("v", "missing", port); !errorsAs(err, &rlErr) || rlErr.Code != EntryNotFound {
 		t.Fatalf("expected entry_not_found, got %v", err)
 	}
 
+	payload = `{"servers":[{"profileId":"west","mappings":[{"enabled":true,"targetClientId":"v","targetChannelId":"dup","localAddress":"127.0.0.1:22002","transportProtocol":"sctp"}]}]}`
+	if _, err := DiscoverMapping("v", "dup", port); !errorsAs(err, &rlErr) || rlErr.Code != ConfigurationDrift || rlErr.Err == nil {
+		t.Fatalf("expected configuration_drift from invalid transport, got %v", err)
+	}
+	payload = `{"servers":[{"profileId":"west","mappings":[{"enabled":true,"targetClientId":"v","targetChannelId":"dup","localAddress":":1234","transportProtocol":"tcp"}]}]}`
+	if _, err := DiscoverMapping("v", "dup", port); !errorsAs(err, &rlErr) || rlErr.Code != InvalidUsage {
+		t.Fatalf("expected unchanged invalid_usage for an empty host, got %v", err)
+	}
+	payload = `{"servers":[{"profileId":"west","mappings":[{"enabled":true,"targetClientId":"v","targetChannelId":"dup","localAddress":"127.0.0.1:0"},{"enabled":true,"targetClientId":"v","targetChannelId":"dup","localAddress":"127.0.0.1:22002","transportProtocol":"tcp"}]}]}`
+	if entry, err := DiscoverMapping("v", "dup", port); err != nil || entry.Port != 22002 {
+		t.Fatalf("expected ready mapping after unready port, got %v (%v)", entry, err)
+	}
 	payload = "{not-json"
 	if _, err := DiscoverMapping("v", "u", port); !errorsAs(err, &rlErr) || rlErr.Code != ConfigurationDrift {
 		t.Fatalf("expected configuration_drift, got %v", err)

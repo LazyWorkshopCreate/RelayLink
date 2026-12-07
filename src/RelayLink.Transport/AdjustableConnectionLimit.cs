@@ -23,6 +23,16 @@ public sealed class AdjustableConnectionLimit
         get { lock (gate) return held; }
     }
 
+    public int CurrentCount
+    {
+        get { lock (gate) return Math.Max(0, maximum - held); }
+    }
+
+    public void ReserveRecovered()
+    {
+        lock (gate) held++;
+    }
+
     public bool TryAcquire()
     {
         lock (gate)

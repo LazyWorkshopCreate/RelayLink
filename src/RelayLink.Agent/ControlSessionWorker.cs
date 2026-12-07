@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -13,6 +14,7 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
 {
     private readonly HttpProxyRuntime httpProxy = new(configuration, logger);
     private readonly ISuspendAwareClock directClock = directClock ?? SystemSuspendAwareClock.Shared;
+    private readonly PeerProbeBudgetTracker probeBudget = new(60, 8, 30, 4);
     private TimeSpan halfCloseDrainTimeout = TimeSpan.FromSeconds(300);
     private TimeSpan tcpIdleTimeout = TimeSpan.Zero;
     private readonly Random random = new();
@@ -82,7 +84,7 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
         var offerDirectQuic = offerDirectEnabled && PeerQuicDirectTransport.IsSupported;
         var offerDirectPlainTcp = offerDirectEnabled;
         await writer.WriteAsync(new Frame(FrameType.Register, JsonProtocolSerializer.Serialize(new RegisterMessage(configuration.ClientId, configuration.Secret, RelayLinkVersion.CurrentSemVer, identity.Fingerprint)
-        { RelayControlReady = offerRelayControl, MappingEncryptionStatus = true, PeerDirectQuicReady = offerDirectQuic, PeerDirectPlainTcpReady = offerDirectPlainTcp, UpdateCapability = updates?.Enabled == true, Platform = updates?.Platform })), handshakeTimeout.Token);
+        { RelayControlReady = offerRelayControl, MappingEncryptionStatus = true, PeerRoutingPolicyStatus = true, PeerDirectLeaseAckReady = true, DirectAuthV2 = true, PeerDirectQuicReady = offerDirectQuic, PeerDirectPlainTcpReady = offerDirectPlainTcp, UpdateCapability = updates?.Enabled == true, Platform = updates?.Platform })), handshakeTimeout.Token);
         var accepted = await reader.ReadAsync(ProtocolConstants.MaxControlPayloadLength, handshakeTimeout.Token);
         if (accepted?.Type == FrameType.Error) throw AgentPermanentException.FromServerError(accepted, "registration");
         if (accepted?.Type != FrameType.RegisterAccepted) throw new ProtocolException("Expected RegisterAccepted.");
@@ -103,12 +105,18 @@ public sealed class ControlSessionWorker(AgentConfiguration configuration, Agent
         logger.LogInformation("Agent control session is online with session {SessionId}.", registration.SessionId);
         using var sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var activeConfiguration = new SessionConfiguration(registration.ConfigVersion, registration.Config);
+        if (registration.PeerDirectPolicy is { } probePolicy)
+            probeBudget.UpdateLimits(probePolicy.MaxProbesPerMinutePerPeer, probePolicy.MaxConcurrentProbesPerPeer,
+                probePolicy.MaxProbesPerMinutePerDestIp, probePolicy.MaxConcurrentProbesPerDestIp);
         await using var peerSession = new PeerSessionCoordinator(configuration, identity, registration.SessionId, writer, logger, quota, sessionCancellation.Token, httpProxy, halfCloseDrainTimeout, tcpIdleTimeout,
             offerRelayControl && registration.RelayControlReady,
             offerDirectQuic && registration.PeerDirectQuicReady,
             offerDirectPlainTcp && registration.PeerDirectPlainTcpReady,
             registration.PeerDirectPolicy,
-            directClock);
+            directClock,
+            (tcpClient.Client.RemoteEndPoint as IPEndPoint)?.Address,
+            probeBudget,
+            status);
         await httpProxy.PrepareAsync(registration.Config, sessionCancellation.Token);
         await writer.WriteAsync(new Frame(FrameType.HttpStatus, JsonProtocolSerializer.Serialize(new HttpStatusMessage(registration.SessionId, registration.ConfigVersion, httpProxy.States))), sessionCancellation.Token);
         peerSession.ApplyConfiguration(httpProxy.EffectivePeerConfiguration(registration.Config));

@@ -185,12 +185,23 @@ public final class ConformanceRunner {
             assertEq("::1", udp.host(), "ipv6 host");
             assertEq("[::1]:20002", udp.endpoint(), "ipv6 discovery endpoint");
 
+            try {
+                EntryDiscovery.discoverMapping("v", "dup", port, "");
+                throw new AssertionError("Expected a profileId requirement for an ambiguous entry");
+            } catch (RelayLinkException ex) {
+                if (!RelayLinkException.CONFIGURATION_DRIFT.equals(ex.code()) || !ex.getMessage().contains("profileId")) {
+                    throw ex;
+                }
+            }
             EntryDescriptor west = EntryDiscovery.discoverMapping("v", "dup", port, "west");
             if (west.port() != 22002) {
                 throw new AssertionError("Expected port 22002 for west profile, got " + west.port());
             }
 
             assertError(RelayLinkException.ENTRY_NOT_FOUND, () -> EntryDiscovery.discoverMapping("v", "missing", port));
+
+            bodyRef.set(bodyRef.get().replace("\"transportProtocol\": \"tcp\"", "\"transportProtocol\": \"sctp\""));
+            assertError(RelayLinkException.CONFIGURATION_DRIFT, () -> EntryDiscovery.discoverMapping("v", "dup", port, "west"));
 
             bodyRef.set("{corrupt");
             assertError(RelayLinkException.CONFIGURATION_DRIFT, () -> EntryDiscovery.discoverMapping("v", "u", port));

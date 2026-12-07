@@ -7,7 +7,7 @@
 调研日期：2026-11-28\
 配套：[调研报告 RES-001](../research/update-notification-and-distribution.md)、[需求 REQ-001R](../requirements/2026-11-28-update-notification-and-distribution.md)、[ADR-0044](../adr/0044-assisted-update-without-self-updater.md)、[切片实现计划 DEV-006](../development/update-notification-implementation-plan.md)
 
-本文为吸纳双 Agent 评审意见修订后的拟议技术设计（`v0.2.0`），与 [REQ-001R](../requirements/2026-11-28-update-notification-and-distribution.md) 及 [DEV-006](../development/update-notification-implementation-plan.md) 配套。实现按切片 1–6 推进；示例配置 `config/examples/*.json` 与 `deploy/docker/server.docker.example.json` 随切片 3/4 代码落地同步更新。
+本文记录自 `v0.1.0-rc.17` 交付的辅助更新机制，与 [REQ-001R](../requirements/2026-11-28-update-notification-and-distribution.md) 及 [DEV-006](../development/update-notification-implementation-plan.md) 配套。实现配置见 `config/examples/*.json` 与 `deploy/docker/server.docker.example.json`。
 
 ## 1. 总体架构与交互流程
 
@@ -223,9 +223,9 @@ sequenceDiagram
   4. 当 `agentTargetPolicy == "matchServer"`：
      - 若 Server 为 `0.0.0-dev`，**不推荐虚假更新**，标 `agentCheckState = "server_dev_build_unmatched"`、`recommendedVersion = null`；
      - 否则先从已拉列表匹配 `v{currentServerSemVer}`，未命中再查 `/releases/tags/v{currentServerSemVer}`；若 `404` 则标 `agentCheckState = "server_release_missing"`（不影响 Server 自身升级提示）；
-- **强制 9 包白名单与 `SHA256SUMS` 严校**：
+- **`SHA256SUMS` 校验**：
   - 发布必须存在大小 `<= 1 MiB` 的 `SHA256SUMS`；逐行解析兼容 `<64位hex>  <filename>` 与 `<64位hex> *<filename>`；
-  - 仅接受 `.github/scripts/check-release-assets.sh` 约定的 9 项命名白名单；出现格式错误或重复文件名行时整份 `SHA256SUMS` 拒绝，防止歧义覆盖。
+  - 忽略空行，校验整份清单的语法与文件名唯一性。允许新版本增加资产，返回的已知资产均须具备有效摘要。`matchServer` 下其他版本的清单异常与同版本对齐分开处理。
 
 ### 4.3 `UpdateCacheStore`（按需 Single-Flight 与内容绑定缓存）
 
@@ -251,7 +251,7 @@ sequenceDiagram
 - **7444 数据端口流式发送（[DataAcceptorService.cs](../../src/RelayLink.Server/Runtime/DataAcceptorService.cs)）**：
   - 校验 `reader.ProtocolVersion == 5`；
   - 认领 `DownloadLease` 并取得缓存只读流及 `ActiveReadLease` 后，在握手 `deadline` 内写回 `FrameType.UpdateDownloadAccepted`；
-  - 随即**退出握手 `deadline` 并立即释放 `unauthenticatedLimit`**，使用 `CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, lease.SessionLifetimeToken)` 进入有界 64 KiB 缓冲。所有 7444 更新传输共享一个 `TokenBucketRateLimiter`，`maxDownloadBytesPerSecond` 限制服务端聚合更新下行带宽。
+  - 随即**退出握手 `deadline` 并立即释放 `unauthenticatedLimit`**，使用 由服务停止、会话断开与 `UpdateDownloadCancel` 共同控制的令牌 进入有界 64 KiB 缓冲。所有 7444 更新传输共享一个 `TokenBucketRateLimiter`，`maxDownloadBytesPerSecond` 限制服务端聚合更新下行带宽。
   - 对网络流写操作配置 `TcpKeepAlive.Enable(client.Client)` 与单次写无进展超时（`60s`），全部字节发送并 `FlushAsync` 后调用 `client.Client.Shutdown(SocketShutdown.Send)` 通知 EOF。
 
 ### 4.5 审计事件与日志（[AuditService.cs](../../src/RelayLink.Server/Runtime/AuditService.cs)）
@@ -335,7 +335,7 @@ stateDiagram-v2
 | Server 或 Agent 的 Linux systemd | 使用管理员独占的 `/var/tmp/relaylink-upgrade-XXXXXX`。停服前复核包、预解包并检查入口。停服后备份、切换程序目录，以实际服务账号检查配置，再启动服务。Agent 先运行 ConfigMigrator。 |
 | macOS launchd | 同样使用 `/var/tmp`，停服后按 `root:wheel` 权限安装，运行配置迁移与检查后重新加载实际 launchd 作业。保留未签名及隔离属性提示。 |
 | Windows Service / ZIP | 使用 `ProgramData` 内仅 SYSTEM 和 Administrators 可访问的暂存目录。先检查摘要及预解包，再停止服务，备份并切换程序目录。 |
-| Windows Inno Setup | 仅实际默认服务名可使用安装器。交互和静默 `/MODE=update` 版本均先复核暂存副本，成功后清理暂存目录。 |
+| Windows Inno Setup | 仅实际默认服务名可使用安装器。交互和静默 `/MODE=update` 版本均先复核暂存副本，并把配置与可读状态复制到独立的时间戳备份目录。旧版服务账号专有的 `identity.pfx` 保留在原位。成功后清理暂存目录。 |
 | standalone | 当前运行账号使用私有暂存目录。手工停进程，完成校验与目录切换后使用原命令启动。Unix 保持原运行账号和文件属主。 |
 | Docker | 在宿主机沿用数据根、UID/GID 与原 Compose 参数。指定 `-Upgrade`，缺少现有 `server.json` 时明确退出。自定义部署附加原来的 `-ComposeFiles`、`-ProjectName` 和 `-EnvFile`。 |
 

@@ -4,7 +4,7 @@ using RelayLink.Transport;
 namespace RelayLink.Agent;
 
 public sealed partial class AgentUpdateCoordinator(AgentProcessConfiguration configuration, AgentConfigurationPath path,
-    ILogger<AgentUpdateCoordinator> logger) : IHostedService
+    ILogger<AgentUpdateCoordinator> logger, TimeSpan? downloadReadIdleTimeout = null) : IHostedService
 {
     private readonly object gate = new();
     private readonly SemaphoreSlim fileDownloads = new(2, 2);

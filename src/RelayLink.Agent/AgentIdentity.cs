@@ -11,6 +11,7 @@ internal sealed class AgentIdentity : IDisposable
 
     public static AgentIdentity LoadOrCreate(string path, string clientId)
     {
+        AgentSecretFiles.ValidateIdentityPath(path);
         if (File.Exists(path)) return Load(path);
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var request = new CertificateRequest($"CN=RelayLink-{clientId}", key, HashAlgorithmName.SHA256);
@@ -21,7 +22,7 @@ internal sealed class AgentIdentity : IDisposable
         var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
-            using (var file = CreatePrivateFile(temporary))
+            using (var file = AgentSecretFiles.CreateFile(temporary))
             {
                 file.Write(generated.Export(X509ContentType.Pkcs12));
                 file.Flush(flushToDisk: true);
@@ -34,6 +35,8 @@ internal sealed class AgentIdentity : IDisposable
 
     private static AgentIdentity Load(string path)
     {
+        AgentSecretFiles.ValidateIdentityPath(path);
+        AgentSecretFiles.RestrictFile(path);
         var keyStorage = OperatingSystem.IsWindows()
             ? X509KeyStorageFlags.UserKeySet
             : OperatingSystem.IsMacOS()
@@ -46,13 +49,6 @@ internal sealed class AgentIdentity : IDisposable
             throw new CryptographicException("Agent E2E identity certificate is missing its private key or has expired.");
         }
         return new AgentIdentity(certificate);
-    }
-
-    private static FileStream CreatePrivateFile(string path)
-    {
-        if (OperatingSystem.IsWindows())
-            return new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        return new FileStream(path, new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite });
     }
 
     public void Dispose() => Certificate.Dispose();

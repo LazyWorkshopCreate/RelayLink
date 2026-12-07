@@ -67,7 +67,7 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
           relaylink server health|overview|version
           relaylink clients ls
           relaylink channels ls <clientId>
-          relaylink channels set <clientId> --channel <id> [--display-name <v>] [--tag <v>]...
+          relaylink channels set <clientId> --channel <id> [--display-name <v>] [--tags <a,b>]
           relaylink mappings ls <clientId>
           relaylink changes submit --type <t> --target <clientId> [--channel <id>] --payload <file>
           relaylink changes ls|get <id>|cancel <id>
@@ -532,29 +532,11 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
         return ExitCodes.Success;
     }
 
-    /// <summary>
-    /// 子命令参数解析：从 rest（已排除全局选项）按「--name value」对提取。
-    /// 布尔旗标值记为 "true"。这是子命令专用参数的唯一解析入口。
-    /// </summary>
     private static Dictionary<string, string> ParseSubArguments(string[] rest)
     {
         var parsed = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var index = 0; index < rest.Length; index++)
-        {
-            var token = rest[index];
-            if (!token.StartsWith('-') || token.Length <= 1) continue;
-            var name = token.TrimStart('-');
-            if (index + 1 < rest.Length && !rest[index + 1].StartsWith('-'))
-            {
-                parsed[name] = rest[index + 1];
-                index++;
-            }
-            else
-            {
-                parsed[name] = "true";
-            }
-        }
-
+        foreach (var (name, value) in CliOptions.ReadSubOptions(rest))
+            parsed[name] = value;
         return parsed;
     }
 
@@ -609,7 +591,7 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
                 patch["udpIdleTimeoutSeconds"] = udpTimeout;
             }
 
-            var repeatedTags = CollectRepeatedOptionValues(subRest, "--tag");
+            var repeatedTags = CollectRepeatedOptionValues(subRest, "tag");
             if (arguments.TryGetValue("tags", out var commaTags))
                 repeatedTags.AddRange(commaTags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
             if (repeatedTags.Count > 0)
@@ -639,19 +621,13 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
         return Usage($"未知的 channels 子命令：{sub}");
     }
 
-    private static List<string> CollectRepeatedOptionValues(string[] args, string optionName)
-    {
-        var values = new List<string>();
-        for (var index = 0; index < args.Length - 1; index++)
-        {
-            if (string.Equals(args[index], optionName, StringComparison.Ordinal) && !args[index + 1].StartsWith('-'))
-                values.Add(args[++index]);
-        }
-        return values;
-    }
+    private static List<string> CollectRepeatedOptionValues(string[] args, string optionName) =>
+        CliOptions.ReadSubOptions(args).Where(option => option.Key == optionName).Select(option => option.Value).ToList();
 
     private async Task<int> MappingsAsync(string[] rest, CancellationToken cancellationToken)
     {
+        var sub = rest.FirstOrDefault() ?? "ls";
+        if (sub != "ls") return Usage($"未知的 mappings 子命令：{sub}");
         var arguments = ParseSubArguments(rest.Skip(1).ToArray());
         var clientId = arguments.TryGetValue("target", out var targetClient) ? targetClient
             : rest.Skip(1).FirstOrDefault(argument => !argument.StartsWith('-')) ?? string.Empty;
@@ -667,14 +643,22 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
     private async Task<int> ChangesAsync(string[] rest, CancellationToken cancellationToken)
     {
         var sub = rest.FirstOrDefault() ?? "ls";
-        using var session = await OpenSessionAsync(cancellationToken);
-        if (session is null) return LastErrorCode;
+        if (sub is not ("ls" or "get" or "cancel" or "submit")) return Usage($"未知的 changes 子命令：{sub}");
+        if (options.DryRun && sub != "submit")
+        {
+            if (sub is "get" or "cancel" && !Guid.TryParse(rest.Skip(1).FirstOrDefault(), out _))
+                return Usage("需要申请 ID。");
+            output.WriteLine($"[dry-run] 将执行 changes {sub}。");
+            return ExitCodes.Success;
+        }
+        using var session = options.DryRun ? null : await OpenSessionAsync(cancellationToken);
+        if (!options.DryRun && session is null) return LastErrorCode;
 
         switch (sub)
         {
             case "ls":
             {
-                var result = await session.Client.ListChangesAsync(session.Device, session.Token, cancellationToken);
+                var result = await session!.Client.ListChangesAsync(session.Device, session.Token, cancellationToken);
                 if (!result.Ok) return MapError(result);
                 Emit(result.Data);
                 return ExitCodes.Success;
@@ -682,7 +666,7 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
             case "get":
             {
                 if (!Guid.TryParse(rest.Skip(1).FirstOrDefault(), out var id)) return Usage("需要申请 ID。");
-                var result = await session.Client.GetChangeAsync(id, session.Device, session.Token, cancellationToken);
+                var result = await session!.Client.GetChangeAsync(id, session.Device, session.Token, cancellationToken);
                 if (!result.Ok) return MapError(result);
                 Emit(result.Data);
                 return ExitCodes.Success;
@@ -690,7 +674,7 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
             case "cancel":
             {
                 if (!Guid.TryParse(rest.Skip(1).FirstOrDefault(), out var id)) return Usage("需要申请 ID。");
-                var result = await session.Client.CancelChangeAsync(id, session.Device, session.Token, cancellationToken);
+                var result = await session!.Client.CancelChangeAsync(id, session.Device, session.Token, cancellationToken);
                 if (!result.Ok) return MapError(result);
                 Emit(result.Data);
                 return ExitCodes.Success;
@@ -735,7 +719,7 @@ public sealed class CliApp(CliOptions options, TextWriter output, TextWriter err
                         payload.RootElement.TryGetProperty("mappingId", out var payloadMapping))
                         target["mappingId"] = payloadMapping.GetString();
                     var key = Guid.NewGuid().ToString();
-                    var result = await session.Client.SubmitChangeAsync(session.Device, session.Token, new
+                    var result = await session!.Client.SubmitChangeAsync(session.Device, session.Token, new
                     {
                         type = changeType,
                         target,

@@ -11,7 +11,21 @@ const walk = async directory => (await Promise.all((await readdir(directory, { w
 const pages = (await walk(site)).filter(file => file.endsWith(".html"));
 const documents = new Map(await Promise.all(pages.map(async file => [file, new JSDOM(await readFile(file, "utf8")).window.document])));
 const catalog = JSON.parse(await readFile(path.join(root, "website/content.json"), "utf8"));
-const versions = (await readdir(path.join(root, "docs/releases"))).filter(file => /^v\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?\.md$/i.test(file));
+const { orderReleaseFiles } = await import("../../scripts/release-versions.mjs");
+const versions = (await readdir(path.join(root, "docs/releases"), { withFileTypes: true }))
+    .filter(entry => entry.isFile() && entry.name.endsWith(".md") && entry.name !== "README.md")
+    .map(entry => entry.name);
+
+test("release ordering follows SemVer 2.0 prerelease precedence", () => {
+    const fixtures = [
+        "v1.0.0-rc.18.md", "v1.0.0-rc.2.md", "v1.0.0-beta.md", "v1.0.0-10.md",
+        "v1.0.0-2.md", "v1.0.0.md", "v1.0.0-beta.foo-1+builder.1.md", "v1.0.0-rc.01.md", "README.md"
+    ];
+    assert.deepEqual(orderReleaseFiles(fixtures), [
+        "v1.0.0.md", "v1.0.0-rc.18.md", "v1.0.0-rc.2.md",
+        "v1.0.0-beta.foo-1+builder.1.md", "v1.0.0-beta.md", "v1.0.0-10.md", "v1.0.0-2.md"
+    ]);
+});
 
 test("every generated page has content, social metadata, and a reciprocal language route", async () => {
     const ogImage = await stat(path.join(site, "assets/og-image.png"));

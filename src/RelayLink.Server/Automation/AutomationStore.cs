@@ -16,7 +16,7 @@ public sealed record AutomationGrant(
     Guid GrantId, string Subject, string Platform, string DeviceThumbprint, string[] Scopes,
     DateTimeOffset CreatedAtUtc, DateTimeOffset ExpiresAtUtc, DateTimeOffset? RevokedAtUtc, string? RevokedBy);
 
-public enum ChangeState { Pending, Approved, Applying, Applied, Rejected, Cancelled, Expired }
+public enum ChangeState { Pending, Approved, Applying, Applied, Rejected, Cancelled, Expired, Failed }
 
 public sealed record ChangeRequest(
     Guid ChangeRequestId, string Type, string TargetKey, string PayloadJson, string? Reason, string RequestedBy,
@@ -24,6 +24,8 @@ public sealed record ChangeRequest(
     string? DecidedBy, string? FailureReason, string IdempotencyKey)
 {
     public string? DeviceThumbprint { get; init; }
+    internal ChangeState? ExecutionOutcome { get; init; }
+    internal string? ExecutionFailure { get; init; }
 }
 
 /// <summary>
@@ -88,6 +90,8 @@ public sealed class AutomationStore : IAsyncDisposable
                 """;
             await command.ExecuteNonQueryAsync(cancellationToken);
             await AddColumnIfMissingAsync(connection, "change_request", "device_thumbprint", "TEXT", cancellationToken);
+            await AddColumnIfMissingAsync(connection, "change_request", "execution_outcome", "TEXT", cancellationToken);
+            await AddColumnIfMissingAsync(connection, "change_request", "execution_failure", "TEXT", cancellationToken);
             await PruneExpiredRecordsAsync(connection, cancellationToken);
             SecretFilePermissions.RestrictDatabase(databasePath);
             initialized = true;
@@ -909,13 +913,33 @@ public sealed class AutomationStore : IAsyncDisposable
         finally { gate.Release(); }
     }
 
-    /// <summary>启动对账：取所有处于 Applying 的申请，交由上层按 (type,target) 复查目标状态。</summary>
+    internal async Task RecordExecutionOutcomeAsync(Guid id, ChangeState outcome, string? failure, CancellationToken cancellationToken)
+    {
+        await InitializeAsync(cancellationToken);
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            await using var connection = await OpenAsync(cancellationToken);
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE change_request SET execution_outcome = $outcome, execution_failure = $failure
+                WHERE change_request_id = $id AND state = 'Applying';
+                """;
+            command.Parameters.AddWithValue("$id", id.ToString());
+            command.Parameters.AddWithValue("$outcome", outcome.ToString());
+            command.Parameters.AddWithValue("$failure", (object?)failure ?? DBNull.Value);
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        finally { gate.Release(); }
+    }
+
+    /// <summary>启动对账时读取处于 Applying 的申请及其已知执行结果。</summary>
     public async Task<IReadOnlyList<ChangeRequest>> ListApplyingChangesAsync(CancellationToken cancellationToken) =>
         await ListChangesAsync(ChangeState.Applying, 256, cancellationToken);
 
     private const string SelectChangeSql = """
         SELECT change_request_id, type, target_key, payload_json, reason, requested_by, state, created_at_utc,
-            expires_at_utc, decided_at_utc, decided_by, failure_reason, idempotency_key, device_thumbprint
+            expires_at_utc, decided_at_utc, decided_by, failure_reason, idempotency_key, device_thumbprint, execution_outcome, execution_failure
         FROM change_request
         """;
 
@@ -927,7 +951,9 @@ public sealed class AutomationStore : IAsyncDisposable
         reader.IsDBNull(10) ? null : reader.GetString(10), reader.IsDBNull(11) ? null : reader.GetString(11),
         reader.GetString(12))
     {
-        DeviceThumbprint = reader.IsDBNull(13) ? null : reader.GetString(13)
+        DeviceThumbprint = reader.IsDBNull(13) ? null : reader.GetString(13),
+        ExecutionOutcome = reader.IsDBNull(14) ? null : Enum.Parse<ChangeState>(reader.GetString(14)),
+        ExecutionFailure = reader.IsDBNull(15) ? null : reader.GetString(15)
     };
 
     public ValueTask DisposeAsync()

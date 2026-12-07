@@ -44,7 +44,7 @@ public sealed class TrafficHistoryService(ServerRuntime runtime, MetricsRegistry
                 return (item.ClientId, item.ChannelId, Value: new Counters(
                     value.BytesToTarget, value.BytesToCaller, value.PeerCiphertextToTarget, value.PeerCiphertextToCaller,
                     value.AcceptedTotal + value.PeerAcceptedTotal, value.OpenedTotal + value.PeerOpenedTotal,
-                    value.OpenFailedTotal + value.PeerOpenFailedTotal));
+                    value.OpenFailedTotal + value.PeerOpenFailedTotal, value.PeerDirectBytesToTarget, value.PeerDirectBytesToCaller));
             }).ToArray();
             await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
             foreach (var item in captured)
@@ -80,8 +80,10 @@ public sealed class TrafficHistoryService(ServerRuntime runtime, MetricsRegistry
         var since = (DateTimeOffset.UtcNow.AddHours(-hours).ToUnixTimeSeconds() / bucketSeconds) * bucketSeconds;
         command.CommandText = """
             SELECT (minute_utc / $bucket) * $bucket, client_id, channel_id,
-                   SUM(direct_to_target + peer_to_target), SUM(direct_to_caller + peer_to_caller),
-                   SUM(accepted), SUM(opened), SUM(failed), SUM(peer_to_target), SUM(peer_to_caller)
+                   SUM(direct_to_target + peer_to_target + peer_direct_to_target),
+                   SUM(direct_to_caller + peer_to_caller + peer_direct_to_caller),
+                   SUM(accepted), SUM(opened), SUM(failed), SUM(peer_to_target), SUM(peer_to_caller),
+                   SUM(peer_direct_to_target), SUM(peer_direct_to_caller)
             FROM traffic_minute
             WHERE minute_utc >= $since AND ($client IS NULL OR client_id = $client)
               AND ($channel IS NULL OR channel_id = $channel)
@@ -98,7 +100,10 @@ public sealed class TrafficHistoryService(ServerRuntime runtime, MetricsRegistry
         while (await reader.ReadAsync(cancellationToken))
             samples.Add(new TrafficHistorySample(DateTimeOffset.FromUnixTimeSeconds(reader.GetInt64(0)), reader.GetString(1), reader.GetString(2),
                 reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7))
-            { PeerCiphertextToTarget = reader.GetInt64(8), PeerCiphertextToCaller = reader.GetInt64(9) });
+            {
+                PeerCiphertextToTarget = reader.GetInt64(8), PeerCiphertextToCaller = reader.GetInt64(9),
+                PeerDirectBytesToTarget = reader.GetInt64(10), PeerDirectBytesToCaller = reader.GetInt64(11)
+            });
         return samples;
     }
 
@@ -135,9 +140,27 @@ public sealed class TrafficHistoryService(ServerRuntime runtime, MetricsRegistry
             CREATE TABLE IF NOT EXISTS history_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             """;
         await schema.ExecuteNonQueryAsync(cancellationToken);
+        await AddDirectColumnsAsync(connection, cancellationToken);
         if (Path.GetExtension(settings.FilePath).Equals(".jsonl", StringComparison.OrdinalIgnoreCase) && File.Exists(settings.FilePath))
             await ImportLegacyAsync(connection, settings.FilePath, settings.RetentionDays, cancellationToken);
         initialized = true;
+    }
+
+    private static async Task AddDirectColumnsAsync(SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        var columns = new HashSet<string>(StringComparer.Ordinal);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "PRAGMA table_info(traffic_minute)";
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken)) columns.Add(reader.GetString(1));
+        }
+        foreach (var column in new[] { "peer_direct_to_target", "peer_direct_to_caller" })
+        {
+            if (columns.Contains(column)) continue;
+            command.CommandText = $"ALTER TABLE traffic_minute ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0";
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
     }
 
     private static async Task ImportLegacyAsync(SqliteConnection connection, string path, int retentionDays, CancellationToken cancellationToken)
@@ -180,14 +203,16 @@ public sealed class TrafficHistoryService(ServerRuntime runtime, MetricsRegistry
         command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO traffic_minute (minute_utc, client_id, channel_id, direct_to_target, direct_to_caller,
-                peer_to_target, peer_to_caller, accepted, opened, failed)
+                peer_to_target, peer_to_caller, accepted, opened, failed, peer_direct_to_target, peer_direct_to_caller)
             VALUES ($minute, $client, $channel, $directTarget, $directCaller,
-                $peerTarget, $peerCaller, $accepted, $opened, $failed)
+                $peerTarget, $peerCaller, $accepted, $opened, $failed, $peerDirectTarget, $peerDirectCaller)
             ON CONFLICT(minute_utc, client_id, channel_id) DO UPDATE SET
                 direct_to_target = direct_to_target + excluded.direct_to_target,
                 direct_to_caller = direct_to_caller + excluded.direct_to_caller,
                 peer_to_target = peer_to_target + excluded.peer_to_target,
                 peer_to_caller = peer_to_caller + excluded.peer_to_caller,
+                peer_direct_to_target = peer_direct_to_target + excluded.peer_direct_to_target,
+                peer_direct_to_caller = peer_direct_to_caller + excluded.peer_direct_to_caller,
                 accepted = accepted + excluded.accepted, opened = opened + excluded.opened,
                 failed = failed + excluded.failed
             """;
@@ -198,6 +223,8 @@ public sealed class TrafficHistoryService(ServerRuntime runtime, MetricsRegistry
         command.Parameters.AddWithValue("$directCaller", delta.DirectToCaller);
         command.Parameters.AddWithValue("$peerTarget", delta.PeerToTarget);
         command.Parameters.AddWithValue("$peerCaller", delta.PeerToCaller);
+        command.Parameters.AddWithValue("$peerDirectTarget", delta.PeerDirectToTarget);
+        command.Parameters.AddWithValue("$peerDirectCaller", delta.PeerDirectToCaller);
         command.Parameters.AddWithValue("$accepted", delta.Accepted);
         command.Parameters.AddWithValue("$opened", delta.Opened);
         command.Parameters.AddWithValue("$failed", delta.Failed);
@@ -244,13 +271,14 @@ public sealed class TrafficHistoryService(ServerRuntime runtime, MetricsRegistry
     private static string Key(string clientId, string channelId) => $"{clientId}\0{channelId}";
 
     private readonly record struct Counters(long DirectToTarget, long DirectToCaller, long PeerToTarget,
-        long PeerToCaller, long Accepted, long Opened, long Failed)
+        long PeerToCaller, long Accepted, long Opened, long Failed, long PeerDirectToTarget = 0, long PeerDirectToCaller = 0)
     {
         public bool IsZero => this == default;
         public Counters Difference(Counters previous) => new(
             Delta(DirectToTarget, previous.DirectToTarget), Delta(DirectToCaller, previous.DirectToCaller),
             Delta(PeerToTarget, previous.PeerToTarget), Delta(PeerToCaller, previous.PeerToCaller),
-            Delta(Accepted, previous.Accepted), Delta(Opened, previous.Opened), Delta(Failed, previous.Failed));
+            Delta(Accepted, previous.Accepted), Delta(Opened, previous.Opened), Delta(Failed, previous.Failed),
+            Delta(PeerDirectToTarget, previous.PeerDirectToTarget), Delta(PeerDirectToCaller, previous.PeerDirectToCaller));
         private static long Delta(long current, long baseline) => current >= baseline ? current - baseline : current;
     }
 }
@@ -260,4 +288,6 @@ public sealed record TrafficHistorySample(DateTimeOffset TimestampUtc, string Cl
 {
     public long PeerCiphertextToTarget { get; init; }
     public long PeerCiphertextToCaller { get; init; }
+    public long PeerDirectBytesToTarget { get; init; }
+    public long PeerDirectBytesToCaller { get; init; }
 }

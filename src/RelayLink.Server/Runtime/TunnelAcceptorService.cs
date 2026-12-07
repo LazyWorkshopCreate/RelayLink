@@ -168,6 +168,10 @@ public sealed class TunnelAcceptorService(
                     session.RelayControlReady = session.ProtocolVersion == 5 && stream is SslStream { IsAuthenticated: true, IsEncrypted: true } && register.RelayControlReady;
                     var serverDirect = runtime.Configuration.Server.PeerDirect;
                     var serverDirectEnabled = serverDirect is not { Enabled: false };
+                    session.PeerDirectLeaseAckReady = register.PeerDirectLeaseAckReady;
+                    session.DirectAuthV2 = register.DirectAuthV2;
+                    session.ControlRemoteIp = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
+                    session.PeerRoutingPolicySupported = register.PeerRoutingPolicyStatus || register.PeerDirectQuicReady || register.PeerDirectPlainTcpReady;
                     session.PeerDirectQuicReady = session.RelayControlReady && serverDirectEnabled && register.PeerDirectQuicReady;
                     session.PeerDirectPlainTcpReady = session.RelayControlReady && serverDirectEnabled && register.PeerDirectPlainTcpReady;
                     session.AttachControlWriter(writer);
@@ -438,7 +442,7 @@ public sealed class TunnelAcceptorService(
             }
 
             if (frame.Type is FrameType.PeerDirectCandidates or FrameType.PeerDirectReady or FrameType.PeerDirectTargetReady or
-                FrameType.PeerDirectCancel or FrameType.PeerDirectCancelAck or FrameType.PeerDirectLeaseRenew or FrameType.PeerDirectClosed)
+                FrameType.PeerDirectCancel or FrameType.PeerDirectCancelAck or FrameType.PeerDirectLeaseRenew or FrameType.PeerDirectClosed or FrameType.PeerDirectLeaseAck)
             {
                 if (!session.PeerDirectQuicReady && !session.PeerDirectPlainTcpReady)
                     throw new ProtocolException("Peer direct controls were not negotiated.");

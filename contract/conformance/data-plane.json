@@ -58,6 +58,18 @@
       "expect": { "error": "entry_unavailable" }
     },
     {
+      "id": "discovery-requires-profile-for-ambiguous-entry",
+      "area": "discovery",
+      "input": { "targetClientId": "v", "targetChannelId": "dup", "matchingProfileIds": ["east", "west"] },
+      "expect": { "error": "configuration_drift" }
+    },
+    {
+      "id": "discovery-rejects-invalid-transport",
+      "area": "discovery",
+      "input": { "targetClientId": "v", "targetChannelId": "dup", "transportProtocol": "sctp" },
+      "expect": { "error": "configuration_drift" }
+    },
+    {
       "id": "sdk-must-not-hold-relay-keys",
       "area": "invariant",
       "input": {},

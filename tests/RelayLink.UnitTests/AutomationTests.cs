@@ -27,32 +27,31 @@ public sealed class AutomationTests
     public void Write_scope_implies_matching_read_scope()
     {
         // 写 scope 覆盖同名读 scope。
-        Assert.True(AutomationScopes.Satisfies([AutomationScopes.ClientsWrite], AutomationScopes.ClientsRead));
+        Assert.True(AutomationScopes.Satisfies(["clients.write"], AutomationScopes.ClientsRead));
         Assert.True(AutomationScopes.Satisfies([AutomationScopes.ChannelsWrite], AutomationScopes.ChannelsRead));
-        Assert.True(AutomationScopes.Satisfies([AutomationScopes.SecurityWrite], AutomationScopes.SecurityRead));
+        Assert.True(AutomationScopes.Satisfies([AutomationScopes.ChangesWrite], AutomationScopes.ChangesRead));
     }
 
     [Fact]
     public void Read_scope_does_not_imply_write_scope()
     {
         // 这是关键方向：只读令牌不得获得写能力。
-        Assert.False(AutomationScopes.Satisfies([AutomationScopes.ClientsRead], AutomationScopes.ClientsWrite));
         Assert.False(AutomationScopes.Satisfies([AutomationScopes.ChannelsRead], AutomationScopes.ChannelsWrite));
-        Assert.False(AutomationScopes.Satisfies([AutomationScopes.SecurityRead], AutomationScopes.SecurityWrite));
+        Assert.False(AutomationScopes.Satisfies([AutomationScopes.ChangesRead], AutomationScopes.ChangesWrite));
     }
 
     [Fact]
     public void Unrelated_scope_does_not_satisfy()
     {
-        Assert.False(AutomationScopes.Satisfies([AutomationScopes.AuditRead], AutomationScopes.ClientsRead));
+        Assert.False(AutomationScopes.Satisfies([AutomationScopes.ChangesRead], AutomationScopes.ClientsRead));
         Assert.False(AutomationScopes.Satisfies([], AutomationScopes.ServerRead));
     }
 
     [Fact]
     public void Normalize_drops_unknown_and_deduplicates()
     {
-        var normalized = AutomationScopes.Normalize(["clients.read", "clients.read", "bogus.scope", "  audit.read  "]);
-        Assert.Equal([AutomationScopes.ClientsRead, AutomationScopes.AuditRead], normalized);
+        var normalized = AutomationScopes.Normalize(["clients.read", "clients.read", "bogus.scope", "  changes.read  "]);
+        Assert.Equal([AutomationScopes.ClientsRead, AutomationScopes.ChangesRead], normalized);
     }
 
     [Fact]
@@ -63,7 +62,7 @@ public sealed class AutomationTests
         // 缩小批准：允许。
         Assert.True(AutomationScopes.IsSubsetOf([AutomationScopes.ClientsRead], requested));
         // 申请中未列出的 scope：拒绝。
-        Assert.False(AutomationScopes.IsSubsetOf([AutomationScopes.ClientsRead, AutomationScopes.AuditRead], requested));
+        Assert.False(AutomationScopes.IsSubsetOf([AutomationScopes.ClientsRead, AutomationScopes.ChangesRead], requested));
     }
 
     // ---------------- 用户码 ----------------
@@ -478,58 +477,33 @@ public sealed class AutomationTests
     }
 }
 
-/// <summary>
-/// 幂等回执缓存的三态与清理窗口边界。修复 D（原为死代码）的回归护栏：
-/// 同键不同载荷 conflict、同键同载荷 replayed、失败 Release 后可重新登记。
-/// </summary>
 public sealed class IdempotencyCacheTests
 {
-    private static RelayLink.Server.IdempotencyCache CreateCache() => new();
     [Fact]
-    public void Same_key_same_payload_is_reserved_once()
+    public async Task Same_grant_and_key_wait_for_the_original_terminal_failure()
     {
-        var cache = CreateCache();
-        Assert.True(cache.TryReserve("k", "f1"));
-        Assert.False(cache.TryReserve("k", "f1")); // 同键重放：不再登记
-        Assert.Equal("f1", cache.GetFingerprint("k"));
-    }
+        var cache = new RelayLink.Server.IdempotencyCache();
+        var grant = Guid.NewGuid();
+        var key = Guid.NewGuid();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var token = deadline.Token;
+        var terminal = new TaskCompletionSource<RelayLink.Server.IdempotencyCache.Response>(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    [Fact]
-    public void Same_key_different_payload_is_detected_as_conflict()
-    {
-        var cache = CreateCache();
-        Assert.True(cache.TryReserve("k", "f1"));
-        Assert.False(cache.TryReserve("k", "f2"));
-        // conflict 的依据是首次指纹与本次不同。
-        Assert.Equal("f1", cache.GetFingerprint("k"));
-    }
+        var original = cache.ExecuteAsync(grant, key, "same", () => terminal.Task, token);
+        var duplicate = cache.ExecuteAsync(grant, key, "same", () => throw new InvalidOperationException("Duplicate execution"), token);
+        Assert.False(duplicate.IsCompleted);
 
-    [Fact]
-    public void Release_allows_retry_after_failure()
-    {
-        // 失败毒化回归：执行失败必须解除预留，否则同键重试命中 replayed 假成功。
-        var cache = CreateCache();
-        Assert.True(cache.TryReserve("k", "f1"));
-        cache.Release("k");
-        Assert.Null(cache.GetFingerprint("k"));
-        Assert.True(cache.TryReserve("k", "f1"));
-    }
+        var different = await cache.ExecuteAsync(grant, key, "different", () => throw new InvalidOperationException(), token);
+        Assert.Equal(409, Assert.IsAssignableFrom<Microsoft.AspNetCore.Http.IStatusCodeHttpResult>(different.Result).StatusCode);
+        var otherGrant = await cache.ExecuteAsync(Guid.NewGuid(), key, "different",
+            () => Task.FromResult(new RelayLink.Server.IdempotencyCache.Response(AutomationJson.Ok(new { }), "recorded")), token);
+        Assert.Equal("recorded", otherGrant.AuditStatus);
 
-    [Fact]
-    public void Different_keys_are_independent()
-    {
-        var cache = CreateCache();
-        Assert.True(cache.TryReserve("k1", "f1"));
-        Assert.True(cache.TryReserve("k2", "f2"));
-        Assert.Equal("f1", cache.GetFingerprint("k1"));
-        Assert.Equal("f2", cache.GetFingerprint("k2"));
-    }
-
-    [Fact]
-    public void Unknown_key_returns_null_fingerprint()
-    {
-        var cache = CreateCache();
-        Assert.Null(cache.GetFingerprint("missing"));
+        var failure = new RelayLink.Server.IdempotencyCache.Response(
+            AutomationJson.Error(AutomationErrors.AuditUnavailable, "audit unavailable", 503));
+        terminal.SetResult(failure);
+        Assert.Same(failure, await original);
+        Assert.Same(failure, await duplicate);
     }
 }
 
@@ -592,11 +566,11 @@ public sealed class Wave3AutomationRegressionTests
     [Fact]
     public void AutomationScopes_TryNormalize_reports_unknown_and_IsSubsetOf_allows_write_to_read_narrowing()
     {
-        Assert.False(AutomationScopes.TryNormalize(["clients.write", "bogus.scope"], out var normalized, out var unknown));
-        Assert.Equal([AutomationScopes.ClientsWrite], normalized);
-        Assert.Equal(["bogus.scope"], unknown);
-        Assert.True(AutomationScopes.IsSubsetOf([AutomationScopes.ClientsRead], [AutomationScopes.ClientsWrite]));
-        Assert.False(AutomationScopes.IsSubsetOf([AutomationScopes.ClientsWrite], [AutomationScopes.ClientsRead]));
+        Assert.False(AutomationScopes.TryNormalize(["channels.write", "bogus.scope", "audit.read"], out var normalized, out var unknown));
+        Assert.Equal([AutomationScopes.ChannelsWrite], normalized);
+        Assert.Equal(["bogus.scope", "audit.read"], unknown);
+        Assert.True(AutomationScopes.IsSubsetOf([AutomationScopes.ChannelsRead], [AutomationScopes.ChannelsWrite]));
+        Assert.False(AutomationScopes.IsSubsetOf([AutomationScopes.ChannelsWrite], [AutomationScopes.ChannelsRead]));
     }
 
     [Fact]
@@ -720,6 +694,9 @@ public sealed class Wave3AutomationRegressionTests
         var relays = new PeerRelayRegistry(runtime, metrics, audit, NullLogger<PeerRelayRegistry>.Instance);
         var writeLock = new ConfigurationWriteLock();
         var channelEditor = new ChannelConfigurationEditor(serverPath, loader, runtime, proxy, relays, runtime.Sessions, writeLock);
+        var invalidPatch = JsonSerializer.Deserialize<ChannelPatch>("""{"tags":["ok",null]}""", AutomationJson.Options)!;
+        Assert.True(invalidPatch.HasNullTags());
+        await Assert.ThrowsAsync<ChannelUpdateException>(() => channelEditor.PatchChannelAsync("agent", "echo", invalidPatch, CancellationToken.None));
         var clientEditor = new ClientConfigurationEditor(serverPath, loader, runtime, proxy, relays, runtime.Sessions, writeLock);
         await using var store = new AutomationStore(serverPath);
         var service = new AutomationChangeService(store, channelEditor, clientEditor, runtime, writeLock, audit, NullLogger<AutomationChangeService>.Instance);
@@ -743,9 +720,9 @@ public sealed class Wave3AutomationRegressionTests
             Assert.True((await service.ApproveAsync(dupSub.Request!.ChangeRequestId, "admin", CancellationToken.None)).Ok);
             var dupExec = await service.ExecuteAsync(dupSub.Request.ChangeRequestId, "admin", CancellationToken.None);
             Assert.False(dupExec.Ok);
-            Assert.Equal(ChangeState.Approved, dupExec.State);
+            Assert.Equal(ChangeState.Failed, dupExec.State);
             var storedDup = await store.GetChangeAsync(dupSub.Request.ChangeRequestId, CancellationToken.None);
-            Assert.Equal(ChangeState.Approved, storedDup!.State);
+            Assert.Equal(ChangeState.Failed, storedDup!.State);
             Assert.False(string.IsNullOrWhiteSpace(storedDup.FailureReason));
 
             // 3. Expired (>24h) approval is rejected.
@@ -767,16 +744,105 @@ public sealed class Wave3AutomationRegressionTests
             Assert.False(expApprove.Ok);
             Assert.Equal(AutomationErrors.Conflict, expApprove.ErrorCode);
 
-            // 4. channel.security preserves Tags.
             using var secTarget = JsonDocument.Parse("""{"clientId":"agent","channelId":"echo"}""");
+            using var disablePayload = JsonDocument.Parse("""{"channelId":"echo","endToEndEncryptionEnabled":false}""");
+            var disable = await service.SubmitAsync("channel.security", secTarget.RootElement, disablePayload.RootElement, null,
+                "device-a", Guid.NewGuid().ToString(), CancellationToken.None, "thumb-a");
+            Assert.True(disable.Ok);
+            Assert.True((await service.ApproveAsync(disable.Request!.ChangeRequestId, "admin", CancellationToken.None)).Ok);
+            var rejectedDisable = await service.ExecuteAsync(disable.Request.ChangeRequestId, "admin", CancellationToken.None);
+            Assert.Equal(ChangeState.Failed, rejectedDisable.State);
+            Assert.Contains("授权互访", (await store.GetChangeAsync(disable.Request.ChangeRequestId, CancellationToken.None))!.FailureReason);
+
+            // 4. channel.security preserves Tags.
             using var secPayload = JsonDocument.Parse("""{"channelId":"echo","endToEndEncryptionEnabled":true}""");
             var secSub = await service.SubmitAsync("channel.security", secTarget.RootElement, secPayload.RootElement, null,
                 "device-a", Guid.NewGuid().ToString(), CancellationToken.None, "thumb-a");
             Assert.True(secSub.Ok);
             Assert.True((await service.ApproveAsync(secSub.Request!.ChangeRequestId, "admin", CancellationToken.None)).Ok);
-            var secExec = await service.ExecuteAsync(secSub.Request.ChangeRequestId, "admin", CancellationToken.None);
-            Assert.True(secExec.Ok);
-            Assert.Equal(["prod", "db"], runtime.Configuration.Clients["agent"].Channels.Single(c => c.ChannelId == "echo").Tags);
+            await writeLock.Gate.WaitAsync();
+            Task<AutomationChangeService.Execution> execution;
+            try
+            {
+                execution = service.ExecuteAsync(secSub.Request.ChangeRequestId, "admin", CancellationToken.None);
+                using var testDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while ((await store.GetChangeAsync(secSub.Request.ChangeRequestId, testDeadline.Token))!.State != ChangeState.Applying)
+                    await Task.Delay(10, testDeadline.Token);
+                // Model a configuration writer holding the gate after saving, before publishing to the runtime.
+                var disk = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(clientPath, testDeadline.Token))!;
+                disk["channels"]![0]!["displayName"] = "Saved while applying";
+                disk["channels"]![0]!["tags"] = new System.Text.Json.Nodes.JsonArray("new-tag");
+                await File.WriteAllTextAsync(clientPath, disk.ToJsonString(), testDeadline.Token);
+            }
+            finally { writeLock.Gate.Release(); }
+            Assert.True((await execution).Ok);
+            var savedChannel = runtime.Configuration.Clients["agent"].Channels.Single(c => c.ChannelId == "echo");
+            Assert.Equal("Saved while applying", savedChannel.DisplayName);
+            Assert.Equal(["new-tag"], savedChannel.Tags);
+
+            var savedServerJson = await File.ReadAllTextAsync(serverPath);
+            var savedClientJson = await File.ReadAllTextAsync(clientPath);
+            try
+            {
+                var ingress = await service.SubmitAsync("channel.security", secTarget.RootElement, secPayload.RootElement, null,
+                    "device-a", Guid.NewGuid().ToString(), CancellationToken.None, "thumb-a");
+                Assert.True(ingress.Ok);
+                Assert.True((await service.ApproveAsync(ingress.Request!.ChangeRequestId, "admin", CancellationToken.None)).Ok);
+                using var key = System.Security.Cryptography.RSA.Create(2048);
+                var certificateRequest = new System.Security.Cryptography.X509Certificates.CertificateRequest("CN=fixture", key,
+                    System.Security.Cryptography.HashAlgorithmName.SHA256, System.Security.Cryptography.RSASignaturePadding.Pkcs1);
+                using var cert = certificateRequest.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow.AddDays(1));
+                var certificatePath = Path.Combine(directory.Path, "certificate.pem");
+                var keyPath = Path.Combine(directory.Path, "key.pem");
+                await File.WriteAllTextAsync(certificatePath, cert.ExportCertificatePem());
+                await File.WriteAllTextAsync(keyPath, key.ExportPkcs8PrivateKeyPem());
+                using var testDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                Task<AutomationChangeService.Execution> action;
+                await writeLock.Gate.WaitAsync(testDeadline.Token);
+                try
+                {
+                    action = service.ExecuteAsync(ingress.Request.ChangeRequestId, "admin", testDeadline.Token);
+                    while ((await store.GetChangeAsync(ingress.Request.ChangeRequestId, testDeadline.Token))!.State != ChangeState.Applying)
+                        await Task.Delay(10, testDeadline.Token);
+                    var server = System.Text.Json.Nodes.JsonNode.Parse(savedServerJson)!;
+                    var ingressPort = FreeTcpPort();
+                    server["automation"] = JsonSerializer.SerializeToNode(new
+                    {
+                        enabled = true, listenAddress = "127.0.0.1", port = ingressPort,
+                        certificatePemPath = certificatePath, privateKeyPemPath = keyPath
+                    });
+                    server["tunnel"]!["tlsEnabled"] = true;
+                    server["tunnel"]!["certificatePemPath"] = certificatePath;
+                    server["tunnel"]!["privateKeyPemPath"] = keyPath;
+                    var client = System.Text.Json.Nodes.JsonNode.Parse(savedClientJson)!;
+                    var channel = client["channels"]![0]!;
+                    channel["authorizedClientsOnly"] = true;
+                    channel["accessSecret"] = secret;
+                    channel["targetPort"] = ingressPort;
+                    await File.WriteAllTextAsync(serverPath, server.ToJsonString(), testDeadline.Token);
+                    await File.WriteAllTextAsync(clientPath, client.ToJsonString(), testDeadline.Token);
+                }
+                finally { writeLock.Gate.Release(); }
+                Assert.Equal(ChangeState.Failed, (await action).State);
+                Assert.Contains("当前自动化接入通道", (await store.GetChangeAsync(ingress.Request.ChangeRequestId, testDeadline.Token))!.FailureReason);
+
+                var httpServer = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(serverPath, testDeadline.Token))!.AsObject();
+                httpServer.Remove("automation");
+                var httpClient = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(clientPath, testDeadline.Token))!;
+                var httpChannel = httpClient["channels"]![0]!;
+                httpChannel["applicationProtocol"] = "http";
+                httpChannel["http"] = JsonSerializer.SerializeToNode(new { upstreamAuthority = $"127.0.0.1:{httpChannel["targetPort"]}" });
+                await File.WriteAllTextAsync(serverPath, httpServer.ToJsonString(), testDeadline.Token);
+                await File.WriteAllTextAsync(clientPath, httpClient.ToJsonString(), testDeadline.Token);
+                var httpError = await Assert.ThrowsAsync<ChannelUpdateException>(() =>
+                    channelEditor.SetChannelEncryptionAsync("agent", "echo", false, testDeadline.Token));
+                Assert.Contains("原始协议", httpError.Message);
+            }
+            finally
+            {
+                await File.WriteAllTextAsync(serverPath, savedServerJson);
+                await File.WriteAllTextAsync(clientPath, savedClientJson);
+            }
 
             // 5. client.create defaults agentServerHost to DefaultAgentServerHost.
             using var newTarget = JsonDocument.Parse("""{"clientId":"new-agent"}""");
@@ -785,10 +851,32 @@ public sealed class Wave3AutomationRegressionTests
                 "device-a", Guid.NewGuid().ToString(), CancellationToken.None, "thumb-a");
             Assert.True(newSub.Ok);
             Assert.True((await service.ApproveAsync(newSub.Request!.ChangeRequestId, "admin", CancellationToken.None)).Ok);
-            Assert.True((await service.ExecuteAsync(newSub.Request.ChangeRequestId, "admin", CancellationToken.None)).Ok);
-            Assert.Equal("relay.example.com", runtime.Configuration.Clients["new-agent"].AgentServerHost);
+            await using (var conn = new SqliteConnection($"Data Source={store.DatabasePath}"))
+            {
+                await conn.OpenAsync();
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = """
+                    CREATE TRIGGER fail_terminal_once BEFORE UPDATE OF state ON change_request
+                    WHEN NEW.state = 'Applied'
+                    BEGIN SELECT RAISE(ABORT, 'simulated terminal state failure'); END;
+                    """;
+                await cmd.ExecuteNonQueryAsync();
+                var deferred = await service.ExecuteAsync(newSub.Request.ChangeRequestId, "admin", CancellationToken.None);
+                Assert.Equal(ChangeState.Applying, deferred.State);
+                Assert.Equal(AutomationErrors.StorageUnavailable, deferred.ErrorCode);
+                Assert.Equal("relay.example.com", runtime.Configuration.Clients["new-agent"].AgentServerHost);
+                await clientEditor.DeleteAsync("new-agent", CancellationToken.None);
+                Assert.False(runtime.Configuration.Clients.ContainsKey("new-agent"));
+                cmd.CommandText = "DROP TRIGGER fail_terminal_once";
+                await cmd.ExecuteNonQueryAsync();
+            }
+            using (var settlement = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
+            {
+                while ((await store.GetChangeAsync(newSub.Request.ChangeRequestId, settlement.Token))!.State != ChangeState.Applied)
+                    await Task.Delay(30, settlement.Token);
+            }
 
-            // 6. channel.delete in Applying reconciles to Applied if parent client is missing.
+            // 6. Recovery requires an outcome associated with the exact change request.
             using var delTarget = JsonDocument.Parse("""{"clientId":"gone-client","channelId":"echo"}""");
             using var delPayload = JsonDocument.Parse("""{"channelId":"echo"}""");
             var delSub = await service.SubmitAsync("channel.delete", delTarget.RootElement, delPayload.RootElement, null,
@@ -800,7 +888,22 @@ public sealed class Wave3AutomationRegressionTests
                 "admin", null, DateTimeOffset.UtcNow, CancellationToken.None));
             await service.ReconcileAsync(CancellationToken.None);
             var delStored = await store.GetChangeAsync(delSub.Request.ChangeRequestId, CancellationToken.None);
-            Assert.Equal(ChangeState.Applied, delStored!.State);
+            Assert.Equal(ChangeState.Approved, delStored!.State);
+
+            Assert.True(await store.TransitionChangeAsync(delSub.Request.ChangeRequestId, ChangeState.Applying, [ChangeState.Approved],
+                "admin", null, DateTimeOffset.UtcNow, CancellationToken.None));
+            await store.RecordExecutionOutcomeAsync(delSub.Request.ChangeRequestId, ChangeState.Applied, null, CancellationToken.None);
+            await service.ReconcileAsync(CancellationToken.None);
+            Assert.Equal(ChangeState.Applied, (await store.GetChangeAsync(delSub.Request.ChangeRequestId, CancellationToken.None))!.State);
+
+            var existingClient = await service.SubmitAsync("client.create", dupTarget.RootElement, dupPayload.RootElement, null,
+                "device-a", Guid.NewGuid().ToString(), CancellationToken.None, "thumb-a");
+            Assert.True(existingClient.Ok);
+            Assert.True((await service.ApproveAsync(existingClient.Request!.ChangeRequestId, "admin", CancellationToken.None)).Ok);
+            Assert.True(await store.TransitionChangeAsync(existingClient.Request.ChangeRequestId, ChangeState.Applying, [ChangeState.Approved],
+                "admin", null, DateTimeOffset.UtcNow, CancellationToken.None));
+            await service.ReconcileAsync(CancellationToken.None);
+            Assert.Equal(ChangeState.Approved, (await store.GetChangeAsync(existingClient.Request.ChangeRequestId, CancellationToken.None))!.State);
         }
         finally
         {

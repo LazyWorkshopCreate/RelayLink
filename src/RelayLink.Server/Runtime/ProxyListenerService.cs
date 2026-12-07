@@ -14,7 +14,7 @@ public sealed class ProxyListenerService(ServerRuntime runtime, PendingConnectio
     private readonly Dictionary<string, ListenerBinding> bindings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, bool> failedBindings = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<long, ActiveProxyConnection> activeConnections = new();
-    private readonly SemaphoreSlim globalLimit = runtime.GlobalConnectionLimit;
+    private readonly AdjustableConnectionLimit globalLimit = runtime.GlobalConnectionLimit;
     private readonly SemaphoreSlim globalPendingLimit = runtime.GlobalPendingLimit;
     private readonly SemaphoreSlim preAdmissionLimit = new(Math.Max(512, runtime.Configuration.Server.Limits.MaxConnections * 4));
     private long connectionTaskSequence;
@@ -318,7 +318,8 @@ public sealed class ProxyListenerService(ServerRuntime runtime, PendingConnectio
             if (!runtime.Sessions.TryGet(client.ClientId, out var session) || session is not { IsReady: true }) { outcome = "agent_offline"; return; }
             if (channel.TransportProtocol == "udp" && session.ProtocolVersion < 4) { outcome = "udp_not_supported"; return; }
             if (channel.ApplicationProtocol == "http" && !session.IsHttpReady(channel)) { outcome = "http_unavailable"; return; }
-            globalHeld = await globalLimit.WaitAsync(0, cancellationToken); if (!globalHeld) { return; }
+            cancellationToken.ThrowIfCancellationRequested();
+            globalHeld = globalLimit.TryAcquire(); if (!globalHeld) { return; }
             cancellationToken.ThrowIfCancellationRequested();
             clientHeld = runtime.ClientConnectionLimits[client.ClientId].TryAcquire(); if (!clientHeld) { return; }
             channelHeld = await binding.ChannelLimit.WaitAsync(0, cancellationToken); if (!channelHeld) { return; }

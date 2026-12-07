@@ -872,7 +872,7 @@ export function App() {
                             <span>本次运行累计流量</span>
                             <strong>
                                 {overview
-                                    ? `${fmt(overview.bytesToTarget + (overview.peerCiphertextToTarget ?? 0))} / ${fmt(overview.bytesToCaller + (overview.peerCiphertextToCaller ?? 0))}`
+                                    ? `${fmt(overview.bytesToTarget + (overview.peerCiphertextToTarget ?? 0) + (overview.peerDirectBytesToTarget ?? 0))} / ${fmt(overview.bytesToCaller + (overview.peerCiphertextToCaller ?? 0) + (overview.peerDirectBytesToCaller ?? 0))}`
                                     : '—'}
                             </strong>
                             <small>
@@ -884,6 +884,13 @@ export function App() {
                                     ? `${fmt(overview.peerCiphertextToTarget)} / ${fmt(overview.peerCiphertextToCaller)}`
                                     : '—'}
                             </small>
+                            {overview && (
+                                <small>
+                                    直连 {overview.peerDirectOpenedTotal ?? 0} 次 ·{' '}
+                                    {fmt(overview.peerDirectBytesToTarget ?? 0)} /{' '}
+                                    {fmt(overview.peerDirectBytesToCaller ?? 0)}
+                                </small>
+                            )}
                         </div>
                     </div>
                 </section>
@@ -1162,23 +1169,34 @@ export function App() {
                                                                 className="flow"
                                                                 title={
                                                                     ch.authorizedClientsOnly
-                                                                        ? '查看此通道服务端中继历史流量'
+                                                                        ? '查看此通道中继与直连历史流量'
                                                                         : '查看此通道历史流量'
                                                                 }
                                                                 onClick={() => void showHistory(client, ch)}
                                                             >
                                                                 {fmt(
                                                                     ch.authorizedClientsOnly
-                                                                        ? ch.peerCiphertextToTarget
+                                                                        ? ch.peerCiphertextToTarget +
+                                                                              (ch.peerDirectBytesToTarget ??
+                                                                                  0)
                                                                         : ch.bytesToTarget,
                                                                 )}{' '}
                                                                 /{' '}
                                                                 {fmt(
                                                                     ch.authorizedClientsOnly
-                                                                        ? ch.peerCiphertextToCaller
+                                                                        ? ch.peerCiphertextToCaller +
+                                                                              (ch.peerDirectBytesToCaller ??
+                                                                                  0)
                                                                         : ch.bytesToCaller,
                                                                 )}
                                                             </button>
+                                                            {ch.authorizedClientsOnly && (
+                                                                <small title="直连方向字节 → 目标 / → 访问方">
+                                                                    直连 {ch.peerDirectOpenedTotal ?? 0} 次 ·{' '}
+                                                                    {fmt(ch.peerDirectBytesToTarget ?? 0)} /{' '}
+                                                                    {fmt(ch.peerDirectBytesToCaller ?? 0)}
+                                                                </small>
+                                                            )}
                                                         </td>
                                                         {session.authenticated && (
                                                             <td>
@@ -2309,7 +2327,10 @@ export function App() {
                                                 className="mono"
                                                 title={
                                                     connection.kind === 'end-to-end'
-                                                        ? `服务端转发的互访字节（${relayMode(connection.endToEndEncryptionEnabled)}）`
+                                                        ? connection.transportPath === 'direct_tcp' ||
+                                                          connection.transportPath === 'direct_quic'
+                                                            ? `${transportPathLabel(connection.transportPath)}上报字节（${relayMode(connection.endToEndEncryptionEnabled)}）`
+                                                            : `服务端转发的互访字节（${relayMode(connection.endToEndEncryptionEnabled)}）`
                                                         : '普通代理传输字节'
                                                 }
                                             >
@@ -2368,7 +2389,7 @@ export function App() {
                 title={`${historyDialog?.client.displayName ?? ''} / ${historyDialog?.channel.displayName ?? ''}`}
                 description={
                     historyDialog?.channel.authorizedClientsOnly
-                        ? `当前为${relayMode(historyDialog.channel.endToEndEncryptionEnabled)}。历史按当时实际中继的字节汇总，包含加密时的密文字节或关闭业务加密时的明文字节。`
+                        ? `当前为${relayMode(historyDialog.channel.endToEndEncryptionEnabled)}。历史汇总服务端中继字节与 Agent 上报的直连字节，按传输时的加密设置计量。`
                         : '历史按分钟记录，可按 24 小时、7 天或 30 天查看。'
                 }
                 open={!!historyDialog}

@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Net;
+using Microsoft.Data.Sqlite;
 using System.Security.Cryptography;
 using RelayLink.Protocol;
 using RelayLink.Transport;
@@ -16,7 +18,7 @@ public sealed class PeerRelayRegistry(
 {
     private readonly ConcurrentDictionary<Guid, PeerRelay> relays = new();
     private readonly ConcurrentDictionary<Guid, RecoveredDirectLease> recoveredLeases = new();
-    private readonly SemaphoreSlim limit = runtime.GlobalConnectionLimit;
+    private readonly AdjustableConnectionLimit limit = runtime.GlobalConnectionLimit;
     private readonly SemaphoreSlim pendingLimit = runtime.GlobalPendingLimit;
     private readonly object quotaLock = new();
     private readonly Dictionary<string, int> channelCounts = new(StringComparer.Ordinal);
@@ -26,6 +28,7 @@ public sealed class PeerRelayRegistry(
             ? new DirectLeaseStore(runtime, Microsoft.Extensions.Logging.Abstractions.NullLogger<DirectLeaseStore>.Instance)
             : null);
     private readonly List<(RecoveredDirectLease Lease, Action Release)> pendingRecoveredSettlements = [];
+    private CancellationToken settlementLifetime;
     private static readonly long RecentRequestWindowTicks = Stopwatch.Frequency * 120;
     private const int RecentRequestsPerSession = 1024;
 
@@ -36,11 +39,6 @@ public sealed class PeerRelayRegistry(
         foreach (var row in rows)
         {
             recoveredLeases[row.ConnectionId] = row;
-            if (row.ExpiredWhileDown)
-            {
-                pendingRecoveredSettlements.Add((row, () => { }));
-                continue;
-            }
             var release = ReserveRecoveredQuota(row.CallerClientId, row.TargetClientId, row.ChannelId);
             pendingRecoveredSettlements.Add((row, release));
         }
@@ -48,6 +46,7 @@ public sealed class PeerRelayRegistry(
 
     public void StartRecoveredLeaseSettlements(CancellationToken shutdownToken)
     {
+        settlementLifetime = shutdownToken;
         if (pendingRecoveredSettlements.Count == 0 || leaseStore is null) return;
         var items = pendingRecoveredSettlements.ToArray();
         pendingRecoveredSettlements.Clear();
@@ -57,29 +56,31 @@ public sealed class PeerRelayRegistry(
         }
     }
 
-    private Action ReserveRecoveredQuota(string callerClientId, string targetClientId, string channelId)
+    internal Action ReserveRecoveredQuota(string callerClientId, string targetClientId, string channelId)
     {
-        var heldGlobal = limit.Wait(0);
+        limit.ReserveRecovered();
         var callerLimit = runtime.ClientConnectionLimits.GetOrAdd(callerClientId, _ => new AdjustableConnectionLimit(runtime.Configuration.Server.Limits.MaxConnections));
         var targetLimit = runtime.ClientConnectionLimits.GetOrAdd(targetClientId, _ => new AdjustableConnectionLimit(runtime.Configuration.Server.Limits.MaxConnections));
         var same = string.Equals(callerClientId, targetClientId, StringComparison.Ordinal);
-        var heldCaller = callerLimit.TryAcquire();
-        var heldTarget = same ? false : targetLimit.TryAcquire();
+        callerLimit.ReserveRecovered();
+        if (!same) targetLimit.ReserveRecovered();
         var key = $"{targetClientId}/{channelId}";
         lock (quotaLock)
         {
             channelCounts[key] = channelCounts.GetValueOrDefault(key) + 1;
         }
+        var released = 0;
         return () =>
         {
+            if (Interlocked.Exchange(ref released, 1) != 0) return;
             lock (quotaLock)
             {
                 if (channelCounts.TryGetValue(key, out var count) && count > 0)
                     channelCounts[key] = count - 1;
             }
-            if (heldTarget) targetLimit.Release();
-            if (heldCaller) callerLimit.Release();
-            if (heldGlobal) limit.Release();
+            if (!same) targetLimit.Release();
+            callerLimit.Release();
+            limit.Release();
         };
     }
 
@@ -87,41 +88,29 @@ public sealed class PeerRelayRegistry(
     {
         try
         {
-            var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var remainingMs = row.ExpiredWhileDown ? 0 : Math.Clamp(row.ExpiresAtMs - nowMs, 0, row.MaxLeaseMs + DirectLeaseStore.SafetyMarginMs);
+            var remainingMs = Math.Clamp(row.RecoveryDeadlineMs - Environment.TickCount64, 0,
+                row.MaxLeaseMs + DirectLeaseStore.SafetyMarginMs);
             if (remainingMs > 0)
                 await Task.Delay(TimeSpan.FromMilliseconds(remainingMs), shutdownToken);
-        }
-        catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
-        {
-            release();
-            return;
-        }
 
-        try
-        {
-            await leaseStore!.MarkRecoveredSettledAsync(row.ConnectionId, CancellationToken.None);
-            var transportPath = row.DirectMode == PeerDirectModes.QuicEncrypted ? PeerTransportPaths.DirectQuic : PeerTransportPaths.DirectTcp;
-            await audit.RecordAsync(new AuditEvent("peer_connection_closed", "aborted")
-            {
-                ReasonCode = "server_restart_lease_expired",
-                ConnectionId = row.ConnectionId,
-                ClientId = row.TargetClientId,
-                ChannelId = row.ChannelId,
-                MappingId = row.MappingId,
-                CallerClientId = row.CallerClientId,
-                TargetClientId = row.TargetClientId,
-                TransportPath = transportPath,
-                Encrypted = row.Encrypted,
-                DurationMs = Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - row.GrantedAtMs),
-                BytesToTarget = 0,
-                BytesToCaller = 0
-            }, CancellationToken.None);
+            release();
+            await SettleDirectLeaseAsync(row.ConnectionId, (0, 0, -1),
+                new AuditEvent("peer_connection_closed", "aborted")
+                {
+                    ReasonCode = "server_restart_lease_expired",
+                    ConnectionId = row.ConnectionId,
+                    ClientId = row.TargetClientId,
+                    ChannelId = row.ChannelId,
+                    MappingId = row.MappingId,
+                    CallerClientId = row.CallerClientId,
+                    TargetClientId = row.TargetClientId,
+                    TransportPath = row.DirectMode == PeerDirectModes.QuicEncrypted ? PeerTransportPaths.DirectQuic : PeerTransportPaths.DirectTcp,
+                    Encrypted = row.Encrypted,
+                    BytesReportedAuthoritative = false,
+                    DurationMs = Math.Max(0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - row.GrantedAtMs)
+                }, shutdownToken);
         }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Could not settle recovered direct lease {ConnectionId}.", row.ConnectionId);
-        }
+        catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested) { }
         finally
         {
             recoveredLeases.TryRemove(row.ConnectionId, out _);
@@ -169,7 +158,7 @@ public sealed class PeerRelayRegistry(
             await RejectAsync(caller, request.RequestId, ErrorCode.ProtocolError, cancellationToken);
             return;
         }
-        if (!limit.Wait(0))
+        if (!limit.TryAcquire())
         {
             await RejectAsync(caller, request.RequestId, ErrorCode.CapacityExceeded, cancellationToken);
             return;
@@ -278,49 +267,58 @@ public sealed class PeerRelayRegistry(
         var caller = relay.Caller;
         var target = relay.Target;
         var fallbackNeeded = false;
+        var openingAttempted = false;
         try
         {
             using (var setupTimeout = CancellationTokenSource.CreateLinkedTokenSource(callerCancellation, caller.LifetimeToken, target.LifetimeToken, relay.LifetimeToken))
             {
                 setupTimeout.CancelAfter(Math.Max(direct.ProbeTimeoutMs + 2500, 4000));
                 var baseStart = direct.CreateStartMessage();
-                var targetStartFrame = new Frame(FrameType.PeerDirectStart, JsonProtocolSerializer.Serialize(baseStart));
-                var callerStartFrame = new Frame(FrameType.PeerDirectStart, JsonProtocolSerializer.Serialize(baseStart with { RequestId = requestId }));
+                var targetStartFrame = new Frame(FrameType.PeerDirectStart, JsonProtocolSerializer.Serialize(baseStart with { ConfirmFirstLease = target.PeerDirectLeaseAckReady }));
+                var callerStartFrame = new Frame(FrameType.PeerDirectStart, JsonProtocolSerializer.Serialize(baseStart with { RequestId = requestId, ConfirmFirstLease = caller.PeerDirectLeaseAckReady }));
                 await target.SendPeerControlAsync(targetStartFrame, setupTimeout.Token);
+                direct.MarkStartSent(toTarget: true);
                 await caller.SendPeerControlAsync(callerStartFrame, setupTimeout.Token);
+                direct.MarkStartSent(toTarget: false);
                 var handshakeId = await direct.WaitReadyAsync(setupTimeout.Token);
 
                 if (relay.Completed || !direct.IsAuthorized())
                 {
-                    await SendDirectCancelAsync(direct, "configuration_changed", authFailed: false);
                     Cleanup(relay, "configuration_changed");
                     return;
                 }
 
-                var maxLeaseMs = (long)direct.LeaseDurationSeconds * 1000L;
-                await leaseStore!.CommitFirstLeaseAsync(
-                    relay.ConnectionId,
-                    caller.ClientId,
-                    target.ClientId,
-                    relay.ChannelId,
-                    relay.MappingId,
-                    caller.SessionId,
-                    target.SessionId,
-                    direct.DirectMode,
-                    relay.Encrypted,
-                    maxLeaseMs,
-                    setupTimeout.Token);
-
-                if (relay.Completed || !direct.IsAuthorized())
+                if (!relay.TryBeginAuditOpening())
                 {
-                    await leaseStore.MarkRecoveredSettledAsync(relay.ConnectionId, CancellationToken.None);
-                    await SendDirectRevokeAsync(direct, "configuration_changed");
-                    Cleanup(relay, "configuration_changed");
+                    Cleanup(relay, "aborted");
+                    return;
+                }
+                openingAttempted = true;
+                var leaseId = Guid.NewGuid();
+                var auditRecorded = false;
+                try
+                {
+                    await leaseStore!.CommitFirstLeaseAsync(
+                        relay.ConnectionId, caller.ClientId, target.ClientId, relay.ChannelId, relay.MappingId,
+                        caller.SessionId, target.SessionId, direct.DirectMode, relay.Encrypted,
+                        (long)direct.LeaseDurationSeconds * 1000L,
+                        new AuditEvent("peer_connection_opened", "success")
+                        {
+                            ConnectionId = relay.ConnectionId, ClientId = target.ClientId, ChannelId = relay.ChannelId,
+                            MappingId = relay.MappingId, CallerClientId = caller.ClientId, TargetClientId = target.ClientId,
+                            TransportPath = direct.TransportPath, Encrypted = relay.Encrypted
+                        }, setupTimeout.Token);
+                    auditRecorded = true;
+                    direct.CommitLease(leaseId);
+                }
+                finally { relay.CompleteAuditOpening(auditRecorded); }
+
+                if (relay.Completed || !direct.IsAuthorized() || direct.AuthFailed)
+                {
+                    Cleanup(relay, direct.AuthFailed ? "peer_direct_auth_failed" : "configuration_changed");
                     return;
                 }
 
-                var leaseId = Guid.NewGuid();
-                var prepId = direct.PrepareLeaseAndTarget(leaseId);
                 var grant = new PeerDirectLeaseGrantMessage(
                     relay.ConnectionId,
                     direct.AttemptId,
@@ -330,52 +328,37 @@ public sealed class PeerRelayRegistry(
                     Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)),
                     IsRenewal: false);
                 var grantFrame = new Frame(FrameType.PeerDirectLeaseGrant, JsonProtocolSerializer.Serialize(grant));
-                await target.SendPeerControlAsync(grantFrame, setupTimeout.Token);
-                await caller.SendPeerControlAsync(grantFrame, setupTimeout.Token);
+                await SendLeaseGrantAsync(direct, target, grantFrame, renewal: false, setupTimeout.Token);
+                await SendLeaseGrantAsync(direct, caller, grantFrame, renewal: false, setupTimeout.Token);
 
+                await direct.WaitLeaseAcksAsync(setupTimeout.Token);
+                if (direct.AuthFailed) throw new PeerDirectAuthMismatchException("peer_direct_auth_failed");
+                if (relay.Completed || !direct.IsAuthorized())
+                {
+                    Cleanup(relay, "configuration_changed");
+                    return;
+                }
+                if (!direct.TryBeginPrepare(out var prepId))
+                {
+                    Cleanup(relay, direct.AuthFailed ? "peer_direct_auth_failed" : "peer_direct_cancelled");
+                    return;
+                }
                 var prepareMsg = new PeerDirectPrepareMessage(direct.Binding, direct.AttemptSeq, handshakeId, prepId);
                 await target.SendPeerControlAsync(new Frame(FrameType.PeerDirectPrepare, JsonProtocolSerializer.Serialize(prepareMsg)), setupTimeout.Token);
 
                 await direct.WaitTargetReadyAsync(setupTimeout.Token);
-
+                if (direct.AuthFailed) throw new PeerDirectAuthMismatchException("peer_direct_auth_failed");
                 if (relay.Completed || !direct.IsAuthorized())
                 {
-                    await leaseStore.MarkRecoveredSettledAsync(relay.ConnectionId, CancellationToken.None);
-                    await SendDirectRevokeAsync(direct, "configuration_changed");
                     Cleanup(relay, "configuration_changed");
                     return;
                 }
 
-                if (!relay.TryBeginAuditOpening())
-                {
-                    await leaseStore.MarkRecoveredSettledAsync(relay.ConnectionId, CancellationToken.None);
-                    Cleanup(relay, "aborted");
-                    return;
-                }
-                var auditRecorded = false;
-                try
-                {
-                    await audit.RecordAsync(new AuditEvent("peer_connection_opened", "success")
-                    {
-                        ConnectionId = relay.ConnectionId,
-                        ClientId = target.ClientId,
-                        ChannelId = relay.ChannelId,
-                        MappingId = relay.MappingId,
-                        CallerClientId = caller.ClientId,
-                        TargetClientId = target.ClientId,
-                        TransportPath = direct.TransportPath,
-                        Encrypted = relay.Encrypted
-                    }, setupTimeout.Token);
-                    auditRecorded = true;
-                }
-                finally { relay.CompleteAuditOpening(auditRecorded); }
-
                 lock (relay)
                 {
-                    if (relay.Completed || !relay.TryReleasePending())
+                    if (relay.Completed || !direct.TryCommitOpen() || !relay.TryReleasePending())
                     {
-                        _ = leaseStore.MarkRecoveredSettledAsync(relay.ConnectionId, CancellationToken.None);
-                        Cleanup(relay, "aborted");
+                        Cleanup(relay, direct.AuthFailed ? "peer_direct_auth_failed" : direct.CancelReason ?? "peer_direct_cancelled");
                         return;
                     }
                     pendingLimit.Release();
@@ -390,9 +373,14 @@ public sealed class PeerRelayRegistry(
 
             await RunDirectActiveLoopAsync(relay, direct);
         }
-        catch (PeerDirectAuthMismatchException ex)
+        catch (AuditUnavailableException exception)
         {
-            await SendDirectCancelAsync(direct, ex.Message, authFailed: true);
+            logger.LogWarning(exception, "Direct opening audit unavailable for {ConnectionId}.", relay.ConnectionId);
+            Cleanup(relay, "audit_unavailable");
+            await TryRejectAfterDirectAsync(caller, requestId, ErrorCode.ChannelUnavailable, callerCancellation);
+        }
+        catch (PeerDirectAuthMismatchException)
+        {
             Cleanup(relay, "peer_direct_auth_failed");
             await TryRejectAfterDirectAsync(caller, requestId, ErrorCode.AuthFailed, callerCancellation);
         }
@@ -400,11 +388,10 @@ public sealed class PeerRelayRegistry(
         {
             if (direct.AuthFailed)
             {
-                await SendDirectCancelAsync(direct, direct.CancelReason ?? "peer_direct_auth_failed", authFailed: true);
                 Cleanup(relay, "peer_direct_auth_failed");
                 await TryRejectAfterDirectAsync(caller, requestId, ErrorCode.AuthFailed, callerCancellation);
             }
-            else if (!direct.LeaseCommitted && !callerCancellation.IsCancellationRequested && !relay.Completed &&
+            else if (!openingAttempted && !callerCancellation.IsCancellationRequested && !relay.Completed &&
                      caller.IsReady && target.IsReady && direct.IsAuthorized())
             {
                 logger.LogInformation(ex, "Peer direct attempt {ConnectionId} fell back to relay.", relay.ConnectionId);
@@ -415,25 +402,23 @@ public sealed class PeerRelayRegistry(
                     using var ackTimeout = CancellationTokenSource.CreateLinkedTokenSource(callerCancellation, caller.LifetimeToken, target.LifetimeToken, relay.LifetimeToken);
                     ackTimeout.CancelAfter(TimeSpan.FromSeconds(2));
                     await direct.WaitCancelAcksAsync(ackTimeout.Token);
-                    ackWaitPassed = !direct.CancelTargetDialed && direct.IsAuthorized() && caller.IsReady && target.IsReady && !relay.Completed;
+                    lock (relay)
+                        ackWaitPassed = direct.IsAuthorized() && caller.IsReady && target.IsReady && !relay.Completed && direct.TryCommitFallback();
                 }
                 catch { }
 
                 if (ackWaitPassed)
                 {
-                    relay.Direct = null;
                     fallbackNeeded = true;
                 }
                 else
                 {
-                    Cleanup(relay, "peer_direct_fallback_rejected");
-                    await TryRejectAfterDirectAsync(caller, requestId, ErrorCode.ChannelUnavailable, callerCancellation);
+                    Cleanup(relay, direct.AuthFailed ? "peer_direct_auth_failed" : "peer_direct_fallback_rejected");
+                    await TryRejectAfterDirectAsync(caller, requestId, direct.AuthFailed ? ErrorCode.AuthFailed : ErrorCode.ChannelUnavailable, callerCancellation);
                 }
             }
             else
             {
-                if (direct.LeaseCommitted)
-                    await leaseStore!.MarkRecoveredSettledAsync(relay.ConnectionId, CancellationToken.None);
                 Cleanup(relay, relay.Completed ? relay.EndReason : "peer_direct_aborted");
                 await TryRejectAfterDirectAsync(caller, requestId, ErrorCode.ChannelUnavailable, callerCancellation);
             }
@@ -441,14 +426,15 @@ public sealed class PeerRelayRegistry(
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Peer direct active loop ended with error for {ConnectionId}.", relay.ConnectionId);
-            if (direct.LeaseCommitted)
-                await leaseStore!.MarkRecoveredSettledAsync(relay.ConnectionId, CancellationToken.None);
             Cleanup(relay, "transport_error");
         }
         finally
         {
             if (!fallbackNeeded)
+            {
+                Cleanup(relay, "peer_direct_aborted");
                 relay.CompleteProcessing();
+            }
         }
 
         if (fallbackNeeded)
@@ -462,8 +448,6 @@ public sealed class PeerRelayRegistry(
 
     private async Task RunDirectActiveLoopAsync(PeerRelay relay, PeerDirectSessionState direct)
     {
-        var channelMetrics = metrics.For(relay.Target.ClientId, relay.ChannelId);
-        var maxLeaseMs = (long)direct.LeaseDurationSeconds * 1000L + DirectLeaseStore.SafetyMarginMs;
         var closeReason = "completed";
         using var tick = new PeriodicTimer(TimeSpan.FromSeconds(1));
         var closeTask = direct.WaitClosedAsync(relay.LifetimeToken);
@@ -480,10 +464,9 @@ public sealed class PeerRelayRegistry(
                 }
                 if (!await tickTask) break;
                 tickTask = tick.WaitForNextTickAsync(relay.LifetimeToken).AsTask();
-                if (Environment.TickCount64 - direct.LastLeaseRefreshTickMs > maxLeaseMs || !direct.IsAuthorized())
+                if (direct.LeaseExpired || !direct.IsAuthorized())
                 {
                     closeReason = direct.IsAuthorized() ? "lease_expired" : "configuration_changed";
-                    await SendDirectRevokeAsync(direct, closeReason);
                     break;
                 }
             }
@@ -491,16 +474,26 @@ public sealed class PeerRelayRegistry(
         catch (OperationCanceledException)
         {
             closeReason = relay.EndReason;
-            await SendDirectRevokeAsync(direct, closeReason);
         }
 
-        var finalReport = direct.LatestCallerBytes;
-        var (deltaTarget, deltaCaller, totalTarget, totalCaller) = await leaseStore!.MarkClosedAsync(
-            relay.ConnectionId, finalReport.ToTarget, finalReport.ToCaller, finalReport.Seq, CancellationToken.None);
-        channelMetrics.AddPeerDirectToTarget(deltaTarget);
-        channelMetrics.AddPeerDirectToCaller(deltaCaller);
-        relay.SetDirectBytes(totalTarget, totalCaller);
         Cleanup(relay, closeReason);
+    }
+
+    private async Task<(long DeltaToTarget, long DeltaToCaller, long TotalToTarget, long TotalToCaller)> SettleDirectLeaseAsync(
+        Guid connectionId, (long ToTarget, long ToCaller, long Seq) report, AuditEvent closing, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            try
+            {
+                return await leaseStore!.MarkClosedAsync(connectionId, report.ToTarget, report.ToCaller, report.Seq, closing, cancellationToken);
+            }
+            catch (Exception exception) when (exception is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException)
+            {
+                logger.LogWarning(exception, "Direct lease settlement pending for {ConnectionId}.", connectionId);
+                await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken);
+            }
+        }
     }
 
     internal async Task HandleDirectFrameAsync(Session sender, Frame frame, CancellationToken cancellationToken)
@@ -510,20 +503,42 @@ public sealed class PeerRelayRegistry(
             case FrameType.PeerDirectCandidates:
             {
                 var msg = JsonProtocolSerializer.Deserialize<PeerDirectCandidatesMessage>(frame.Payload.Span);
-                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Direct is not { } direct ||
+                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Completed || relay.Direct is not { } direct ||
                     msg.AttemptId != direct.AttemptId || msg.AttemptSeq != direct.AttemptSeq)
                     return;
                 if (sender != relay.Caller && sender != relay.Target)
                     throw new ProtocolException("Direct candidates belong to another session.");
                 var peer = sender == relay.Caller ? relay.Target : relay.Caller;
-                var clamped = new PeerDirectCandidatesMessage(msg.ConnectionId, msg.AttemptId, msg.AttemptSeq, (msg.Candidates ?? []).Take(8).ToArray());
-                await TrySendPeerControlAsync(peer, new Frame(FrameType.PeerDirectCandidates, JsonProtocolSerializer.Serialize(clamped)), cancellationToken);
+                var observed = sender.ControlRemoteIp is { } source ? PeerProbePolicy.NormalizeIp(source) : null;
+                var candidates = (msg.Candidates ?? []).Take(8).Where(candidate =>
+                    IPAddress.TryParse(candidate.Address, out var address) &&
+                    !PeerProbePolicy.IsAlwaysDenied(address) &&
+                    (PeerProbePolicy.IsPrivateOrInternal(address) || PeerProbePolicy.NormalizeIp(address).Equals(observed)));
+                var clamped = new PeerDirectCandidatesMessage(msg.ConnectionId, msg.AttemptId, msg.AttemptSeq, candidates.ToArray());
+                using var candidateLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, relay.LifetimeToken);
+                try
+                {
+                    await direct.WaitStartSentAsync(peer == relay.Target, candidateLifetime.Token);
+                    await TrySendPeerControlAsync(peer, new Frame(FrameType.PeerDirectCandidates, JsonProtocolSerializer.Serialize(clamped)), candidateLifetime.Token);
+                }
+                catch (OperationCanceledException) when (candidateLifetime.IsCancellationRequested) { }
+                break;
+            }
+            case FrameType.PeerDirectLeaseAck:
+            {
+                var msg = JsonProtocolSerializer.Deserialize<PeerDirectLeaseAckMessage>(frame.Payload.Span);
+                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Completed || relay.Direct is not { } direct ||
+                    msg.AttemptId != direct.AttemptId)
+                    return;
+                if (sender != relay.Caller && sender != relay.Target)
+                    throw new ProtocolException("Direct lease acknowledgement belongs to another session.");
+                direct.RecordLeaseAck(sender == relay.Target, msg);
                 break;
             }
             case FrameType.PeerDirectReady:
             {
                 var msg = JsonProtocolSerializer.Deserialize<PeerDirectReadyMessage>(frame.Payload.Span);
-                if (!relays.TryGetValue(msg.Binding.ConnectionId, out var relay) || relay.Direct is not { } direct ||
+                if (!relays.TryGetValue(msg.Binding.ConnectionId, out var relay) || relay.Completed || relay.Direct is not { } direct ||
                     msg.Binding.AttemptId != direct.AttemptId)
                     return;
                 if (sender != relay.Caller && sender != relay.Target)
@@ -534,7 +549,7 @@ public sealed class PeerRelayRegistry(
             case FrameType.PeerDirectTargetReady:
             {
                 var msg = JsonProtocolSerializer.Deserialize<PeerDirectTargetReadyMessage>(frame.Payload.Span);
-                if (!relays.TryGetValue(msg.Binding.ConnectionId, out var relay) || relay.Direct is not { } direct ||
+                if (!relays.TryGetValue(msg.Binding.ConnectionId, out var relay) || relay.Completed || relay.Direct is not { } direct ||
                     msg.Binding.AttemptId != direct.AttemptId)
                     return;
                 if (sender != relay.Target)
@@ -545,18 +560,20 @@ public sealed class PeerRelayRegistry(
             case FrameType.PeerDirectCancel:
             {
                 var msg = JsonProtocolSerializer.Deserialize<PeerDirectCancelMessage>(frame.Payload.Span);
-                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Direct is not { } direct ||
+                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Completed || relay.Direct is not { } direct ||
                     msg.AttemptId != direct.AttemptId)
                     return;
                 if (sender != relay.Caller && sender != relay.Target)
                     throw new ProtocolException("Direct cancel belongs to another session.");
                 direct.RecordCancel(sender == relay.Target, msg);
+                if (msg.AttemptSeq == direct.AttemptSeq && direct.LeaseCommitted)
+                    Cleanup(relay, direct.AuthFailed ? "peer_direct_auth_failed" : direct.CancelReason ?? "peer_direct_cancelled");
                 break;
             }
             case FrameType.PeerDirectCancelAck:
             {
                 var msg = JsonProtocolSerializer.Deserialize<PeerDirectCancelAckMessage>(frame.Payload.Span);
-                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Direct is not { } direct ||
+                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Completed || relay.Direct is not { } direct ||
                     msg.AttemptId != direct.AttemptId)
                     return;
                 if (sender != relay.Caller && sender != relay.Target)
@@ -567,11 +584,12 @@ public sealed class PeerRelayRegistry(
             case FrameType.PeerDirectLeaseRenew:
             {
                 var msg = JsonProtocolSerializer.Deserialize<PeerDirectLeaseRenewMessage>(frame.Payload.Span);
-                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Direct is not { } direct ||
+                if (!relays.TryGetValue(msg.ConnectionId, out var relay) || relay.Completed || relay.Direct is not { } direct ||
                     msg.AttemptId != direct.AttemptId || msg.AttemptSeq != direct.AttemptSeq)
                     return;
                 if (sender != relay.Caller && sender != relay.Target)
                     throw new ProtocolException("Direct lease renew belongs to another session.");
+                if (!direct.CanRenew()) return;
                 if (msg.LeaseId != direct.LeaseId || !direct.IsAuthorized() || relay.Completed)
                 {
                     await TrySendPeerControlAsync(sender, new Frame(FrameType.PeerDirectRevoke,
@@ -579,32 +597,51 @@ public sealed class PeerRelayRegistry(
                     direct.ForceClose("configuration_changed");
                     return;
                 }
-                direct.TouchRenewal();
                 var maxLeaseMs = (long)direct.LeaseDurationSeconds * 1000L;
                 var isCaller = sender == relay.Caller;
-                if (isCaller)
+                bool accepted;
+                long deltaTarget, deltaCaller;
+                try
+                {
+                    (accepted, deltaTarget, deltaCaller) = await leaseStore!.RenewLeaseAsync(
+                        msg.ConnectionId, maxLeaseMs, msg.BytesToTarget, msg.BytesToCaller, isCaller ? msg.ReportSeq : -1, cancellationToken);
+                }
+                catch (Exception exception) when (exception is SqliteException or IOException or UnauthorizedAccessException or InvalidOperationException)
+                {
+                    logger.LogWarning(exception, "Could not renew direct lease {ConnectionId}.", msg.ConnectionId);
+                    Cleanup(relay, "lease_storage_unavailable");
+                    return;
+                }
+                if (accepted && isCaller)
                 {
                     direct.RecordCallerBytes(msg.BytesToTarget, msg.BytesToCaller, msg.ReportSeq);
-                    var (accepted, deltaTarget, deltaCaller) = await leaseStore!.RenewLeaseAsync(
-                        msg.ConnectionId, maxLeaseMs, msg.BytesToTarget, msg.BytesToCaller, msg.ReportSeq, cancellationToken);
-                    if (!accepted)
-                    {
-                        await SendDirectRevokeAsync(direct, "lease_rejected");
-                        direct.ForceClose("lease_rejected");
-                        return;
-                    }
                     var chMetrics = metrics.For(relay.Target.ClientId, relay.ChannelId);
                     chMetrics.AddPeerDirectToTarget(deltaTarget);
                     chMetrics.AddPeerDirectToCaller(deltaCaller);
                     var latest = direct.LatestCallerBytes;
                     relay.SetDirectBytes(latest.ToTarget, latest.ToCaller);
                 }
+                if (!accepted || !direct.IsAuthorized() || relay.Completed)
+                {
+                    Cleanup(relay, "lease_rejected");
+                    return;
+                }
                 var replyGrant = new PeerDirectLeaseGrantMessage(
                     msg.ConnectionId, msg.AttemptId, msg.AttemptSeq, msg.LeaseId,
                     direct.LeaseDurationSeconds * 1000,
                     Convert.ToBase64String(RandomNumberGenerator.GetBytes(16)),
-                    IsRenewal: true);
-                await TrySendPeerControlAsync(sender, new Frame(FrameType.PeerDirectLeaseGrant, JsonProtocolSerializer.Serialize(replyGrant)), cancellationToken);
+                    IsRenewal: true, RenewalSeq: msg.RenewalSeq);
+                using var renewalDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, relay.LifetimeToken);
+                renewalDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+                try
+                {
+                    await SendLeaseGrantAsync(direct, sender, new Frame(FrameType.PeerDirectLeaseGrant, JsonProtocolSerializer.Serialize(replyGrant)),
+                        renewal: true, renewalDeadline.Token);
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or InvalidOperationException or ProtocolException)
+                {
+                    Cleanup(relay, "lease_grant_failed");
+                }
                 break;
             }
             case FrameType.PeerDirectClosed:
@@ -619,6 +656,25 @@ public sealed class PeerRelayRegistry(
                 break;
             }
         }
+    }
+
+    private static async Task SendLeaseGrantAsync(PeerDirectSessionState direct, Session recipient, Frame frame,
+        bool renewal, CancellationToken ct)
+    {
+        if (!direct.TryBeginLeaseWrite(renewal)) return;
+        var delivered = false;
+        try
+        {
+            await recipient.SendPeerControlDrainedAsync(frame, ct);
+            delivered = true;
+        }
+        catch (FrameWriteException)
+        {
+            // The payload may have reached the peer before the flush failed.
+            delivered = true;
+            throw;
+        }
+        finally { direct.FinishLeaseWrite(delivered); }
     }
 
     private static async Task SendDirectCancelAsync(PeerDirectSessionState direct, string reasonCode, bool authFailed)
@@ -758,7 +814,7 @@ public sealed class PeerRelayRegistry(
 
     public bool TryDisconnect(string clientId, string channelId, Guid connectionId)
     {
-        if (!relays.TryGetValue(connectionId, out var relay) || relay.Target.ClientId != clientId || relay.ChannelId != channelId) return false;
+        if (!relays.TryGetValue(connectionId, out var relay) || relay.Completed || relay.Target.ClientId != clientId || relay.ChannelId != channelId) return false;
         Cleanup(relay, "admin_disconnected");
         return true;
     }
@@ -945,8 +1001,10 @@ public sealed class PeerRelayRegistry(
     {
         lock (relay)
         {
-            if (!relays.TryRemove(new KeyValuePair<Guid, PeerRelay>(relay.ConnectionId, relay))) return;
+            if (relay.Completed || !relays.TryGetValue(relay.ConnectionId, out var current) || !ReferenceEquals(current, relay)) return;
+            relay.Direct?.StopLeaseGrants();
             relay.Complete(reason);
+            if (relay.Direct is null) relays.TryRemove(new KeyValuePair<Guid, PeerRelay>(relay.ConnectionId, relay));
         }
         _ = FinishCleanupAsync(relay);
     }
@@ -962,38 +1020,73 @@ public sealed class PeerRelayRegistry(
             pendingLimit.Release();
             ReleasePendingQuotas(relay.Caller.ClientId, relay.Target.ClientId);
         }
-        limit.Release();
-        ReleaseQuotas(relay.Caller.ClientId, relay.Target.ClientId, relay.ChannelId);
-        var termination = RecordTerminationAsync(relay);
-        if (relay.Direct is { Active: true } activeDirect)
+        if (relay.Direct is { } direct)
         {
-            var revoke = new Frame(FrameType.PeerDirectRevoke, JsonProtocolSerializer.Serialize(new PeerDirectRevokeMessage(relay.ConnectionId, activeDirect.AttemptId, relay.EndReason)));
-            await Task.WhenAll(termination, NotifyAbortAsync(relay.Caller, revoke), NotifyAbortAsync(relay.Target, revoke));
+            var notification = direct.Active || direct.LeaseCommitted
+                ? SendDirectRevokeAsync(direct, relay.EndReason)
+                : SendDirectCancelAsync(direct, relay.EndReason, direct.AuthFailed);
+            var releaseQuota = ReleaseDirectQuotasAsync(relay, direct);
+            if (direct.Active)
+            {
+                try { await direct.WaitCallerClosedAsync(settlementLifetime); }
+                catch (TimeoutException) { logger.LogDebug("Final direct byte counts unavailable for {ConnectionId}.", relay.ConnectionId); }
+                catch (OperationCanceledException) when (settlementLifetime.IsCancellationRequested) { }
+            }
+            var authoritative = direct.SealFinalBytes();
+            await releaseQuota;
+            relays.TryRemove(new KeyValuePair<Guid, PeerRelay>(relay.ConnectionId, relay));
+            await Task.WhenAll(notification, RecordTerminationAsync(relay, authoritative));
+            return;
         }
-        else if (!relay.Opened && relay.Setup is { } setup && relay.Direct is null)
+
+        ReleaseConnectionQuotas(relay);
+        if (!relay.Opened && relay.Setup is { } setup)
         {
             var aborted = new Frame(FrameType.PeerRelayAborted, JsonProtocolSerializer.Serialize(new PeerRelaySignal(setup.Binding, "")));
-            await Task.WhenAll(termination, NotifyAbortAsync(relay.Caller, aborted), NotifyAbortAsync(relay.Target, aborted));
+            await Task.WhenAll(NotifyAbortAsync(relay.Caller, aborted), NotifyAbortAsync(relay.Target, aborted), RecordTerminationAsync(relay));
         }
-        else await termination;
+        else await RecordTerminationAsync(relay);
     }
 
-    private async Task RecordTerminationAsync(PeerRelay relay)
+    private async Task ReleaseDirectQuotasAsync(PeerRelay relay, PeerDirectSessionState direct)
+    {
+        try { await direct.WaitLeaseClosureAsync(settlementLifetime); }
+        catch (OperationCanceledException) when (settlementLifetime.IsCancellationRequested) { }
+        finally { ReleaseConnectionQuotas(relay); }
+    }
+
+    private void ReleaseConnectionQuotas(PeerRelay relay)
+    {
+        limit.Release();
+        ReleaseQuotas(relay.Caller.ClientId, relay.Target.ClientId, relay.ChannelId);
+    }
+
+    private async Task RecordTerminationAsync(PeerRelay relay, bool? bytesReportedAuthoritative = null)
     {
         await relay.WaitForAuditOpeningAsync();
         var snapshot = relay.Snapshot();
-        var transportPath = relay.TransportPath;
+        var transportPath = relay.Direct is { LeaseCommitted: true } committed ? committed.TransportPath : relay.TransportPath;
         try
         {
-            await audit.RecordAsync(new AuditEvent(relay.AuditOpened ? "peer_connection_closed" : "peer_connection_rejected", relay.Opened && relay.AuditOpened && relay.EndReason == "completed" ? "completed" : "aborted")
+            var closing = new AuditEvent(relay.AuditOpened ? "peer_connection_closed" : "peer_connection_rejected", relay.Opened && relay.AuditOpened && relay.EndReason == "completed" ? "completed" : "aborted")
             {
                 ReasonCode = relay.EndReason, ConnectionId = relay.ConnectionId, ClientId = relay.Target.ClientId,
                 ChannelId = relay.ChannelId, MappingId = relay.MappingId, CallerClientId = relay.Caller.ClientId,
                 TargetClientId = relay.Target.ClientId, DurationMs = (long)(DateTimeOffset.UtcNow - relay.StartedAtUtc).TotalMilliseconds,
                 BytesToTarget = snapshot.BytesToTarget, BytesToCaller = snapshot.BytesToCaller,
                 TransportPath = relay.AuditOpened ? transportPath : null,
+                BytesReportedAuthoritative = bytesReportedAuthoritative,
                 Encrypted = relay.AuditOpened ? relay.Encrypted : null
-            });
+            };
+            if (relay.Direct is { LeaseCommitted: true } direct)
+            {
+                var (toTarget, toCaller, _, _) = await SettleDirectLeaseAsync(
+                    relay.ConnectionId, direct.LatestCallerBytes, closing, settlementLifetime);
+                var channelMetrics = metrics.For(relay.Target.ClientId, relay.ChannelId);
+                channelMetrics.AddPeerDirectToTarget(toTarget);
+                channelMetrics.AddPeerDirectToCaller(toCaller);
+            }
+            else await audit.RecordAsync(closing);
         }
         catch (Exception exception) { logger.LogError(exception, "Could not persist peer termination audit for {ConnectionId}.", relay.ConnectionId); }
     }

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Data.Sqlite;
 using RelayLink.Server.Configuration;
 using RelayLink.Server.Runtime;
 
@@ -7,7 +8,7 @@ namespace RelayLink.Server.Automation;
 /// <summary>
 /// C 类结构性变更申请。只能生成申请，由管理员在管理页面批准后执行一次。
 /// 执行分两段并带 applying 中间态：配置写入与状态落库是两个存储、无跨库事务，
-/// 因此必须靠 applying 暴露「执行中」，并在启动时按 (type,target) 对账恢复。
+/// 因此用 applying 暴露「执行中」，启动时以同一申请的持久化执行结果恢复。
 /// </summary>
 public sealed class AutomationChangeService(
     AutomationStore store,
@@ -16,7 +17,8 @@ public sealed class AutomationChangeService(
     ServerRuntime runtime,
     ConfigurationWriteLock writeLock,
     AuditService audit,
-    ILogger<AutomationChangeService> logger)
+    ILogger<AutomationChangeService> logger,
+    IHostApplicationLifetime? lifetime = null)
 {
     public static readonly IReadOnlyList<string> SupportedTypes =
     ["client.create", "client.delete", "channel.create", "channel.delete", "mapping.create", "channel.security"];
@@ -260,7 +262,7 @@ public sealed class AutomationChangeService(
 
     /// <summary>
     /// 执行一次。顺序是：置 applying 并落库 → 在配置写锁内写入配置 → 置 applied 并落库。
-    /// 不自动重试；失败回到 approved 并记录原因，由管理员决定重试或拒绝。
+    /// 执行进入 applying 后使用独立期限，写入最终 applied 或 failed。
     /// </summary>
     public async Task<Execution> ExecuteAsync(Guid changeRequestId, string admin, CancellationToken cancellationToken)
     {
@@ -275,27 +277,120 @@ public sealed class AutomationChangeService(
                 DateTimeOffset.UtcNow, cancellationToken))
             return new Execution(false, AutomationErrors.Conflict, "该申请状态已变化或已过期。", request.State);
 
-        await TryAuditAsync("automation_change_applying", "accepted", changeRequestId, admin, cancellationToken, deviceThumbprint: request.DeviceThumbprint);
-
-        try
+        var execution = Task.Run(() => FinishExecutionAsync(request, admin));
+        try { return await execution.WaitAsync(cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            await ApplyAsync(request, cancellationToken);
-            await store.TransitionChangeAsync(changeRequestId, ChangeState.Applied, [ChangeState.Applying], admin, null,
-                DateTimeOffset.UtcNow, cancellationToken, requireUnexpired: false);
-            await TryAuditAsync("automation_change_applied", "accepted", changeRequestId, admin, cancellationToken, deviceThumbprint: request.DeviceThumbprint);
-            return new Execution(true, null, null, ChangeState.Applied);
-        }
-        catch (Exception exception) when (exception is ChannelUpdateException or ClientUpdateException or ConfigurationException or InvalidOperationException or IOException or UnauthorizedAccessException)
-        {
-            logger.LogError(exception, "Automation change {ChangeRequestId} of type {Type} failed.", changeRequestId, request.Type);
-            await store.TransitionChangeAsync(changeRequestId, ChangeState.Approved, [ChangeState.Applying], admin, exception.Message,
-                DateTimeOffset.UtcNow, cancellationToken, requireUnexpired: false);
-            await TryAuditAsync("automation_change_failed", "failed", changeRequestId, admin, cancellationToken, deviceThumbprint: request.DeviceThumbprint);
-            return new Execution(false, AutomationErrors.ValidationFailed, exception.Message, ChangeState.Approved);
+            _ = ObserveExecutionAsync(execution, changeRequestId);
+            throw;
         }
     }
 
-    private async Task ApplyAsync(ChangeRequest request, CancellationToken cancellationToken)
+    private async Task<Execution> FinishExecutionAsync(ChangeRequest request, string admin)
+    {
+        var changeRequestId = request.ChangeRequestId;
+        var state = ChangeState.Applied;
+        string? failure = null;
+        var committed = false;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            await TryAuditAsync("automation_change_applying", "accepted", changeRequestId, admin, deadline.Token,
+                deviceThumbprint: request.DeviceThumbprint);
+            await ApplyAsync(request, () => committed = true, deadline.Token);
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Automation change {ChangeRequestId} of type {Type} failed.", changeRequestId, request.Type);
+            if (!committed)
+            {
+                state = ChangeState.Failed;
+                failure = exception is OperationCanceledException ? "变更执行超时。" : exception.Message;
+            }
+        }
+
+        using var settlement = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            if (!await RecordFinalStateAsync(request, state, admin, failure, settlement.Token))
+                return new Execution(false, AutomationErrors.Conflict, "无法确认变更的终态。", ChangeState.Applying);
+        }
+        catch (Exception exception) when (IsSettlementFailure(exception))
+        {
+            logger.LogWarning(exception, "Scheduling reconciliation for automation change {ChangeRequestId}.", changeRequestId);
+            _ = RetrySettlementAsync(request, state, admin, failure, lifetime?.ApplicationStopping ?? CancellationToken.None);
+            return new Execution(false, AutomationErrors.StorageUnavailable, "配置更新已结束，变更状态正在对账。", ChangeState.Applying);
+        }
+
+        try
+        {
+            await TryAuditAsync(state == ChangeState.Applied ? "automation_change_applied" : "automation_change_failed",
+                state == ChangeState.Applied ? "accepted" : "failed", changeRequestId, admin, settlement.Token,
+                deviceThumbprint: request.DeviceThumbprint);
+        }
+        catch (OperationCanceledException) when (settlement.IsCancellationRequested)
+        {
+            logger.LogWarning("Terminal audit timed out for automation change {ChangeRequestId}.", changeRequestId);
+        }
+        return failure is null
+            ? new Execution(true, null, null, state)
+            : new Execution(false, AutomationErrors.ValidationFailed, failure, state);
+    }
+
+    private async Task<bool> RecordFinalStateAsync(ChangeRequest request, ChangeState state, string actor, string? failure,
+        CancellationToken cancellationToken)
+    {
+        await store.RecordExecutionOutcomeAsync(request.ChangeRequestId, state, failure, cancellationToken);
+        return await store.TransitionChangeAsync(request.ChangeRequestId, state, [ChangeState.Applying], actor, failure,
+            DateTimeOffset.UtcNow, cancellationToken, requireUnexpired: false);
+    }
+
+    private static bool IsSettlementFailure(Exception exception) =>
+        exception is SqliteException or IOException or UnauthorizedAccessException or OperationCanceledException;
+
+    private async Task RetrySettlementAsync(ChangeRequest request, ChangeState state, string admin, string? failure,
+        CancellationToken stoppingToken)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                deadline.CancelAfter(TimeSpan.FromSeconds(15));
+                try
+                {
+                    var changed = await RecordFinalStateAsync(request, state, admin, failure, deadline.Token);
+
+                    if (changed)
+                        await TryAuditAsync(state == ChangeState.Applied ? "automation_change_applied" : "automation_change_failed",
+                            state == ChangeState.Applied ? "accepted" : "failed", request.ChangeRequestId, admin, deadline.Token,
+                            deviceThumbprint: request.DeviceThumbprint);
+                    return;
+                }
+                catch (Exception exception) when (IsSettlementFailure(exception) && !stoppingToken.IsCancellationRequested)
+                {
+                    logger.LogWarning(exception, "Automation change {ChangeRequestId} still awaits reconciliation.", request.ChangeRequestId);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Automation change {ChangeRequestId} reconciliation stopped.", request.ChangeRequestId);
+        }
+    }
+
+    private async Task ObserveExecutionAsync(Task execution, Guid changeRequestId)
+    {
+        try { await execution; }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "Detached automation change {ChangeRequestId} could not record its terminal state.", changeRequestId);
+        }
+    }
+
+    private async Task ApplyAsync(ChangeRequest request, Action onCommitted, CancellationToken cancellationToken)
     {
         using var payload = JsonDocument.Parse(request.PayloadJson);
         var root = payload.RootElement;
@@ -312,10 +407,10 @@ public sealed class AutomationChangeService(
                     GetString(root, "agentServerHost") ?? runtime.Configuration.Server.Tunnel.DefaultAgentServerHost)
                 {
                     Tags = GetStringArray(root, "tags") ?? []
-                }, cancellationToken);
+                }, cancellationToken, onCommitted);
                 break;
             case "client.delete":
-                await clientEditor.DeleteAsync(clientId, cancellationToken);
+                await clientEditor.DeleteAsync(clientId, cancellationToken, onCommitted);
                 break;
             case "channel.create":
                 await channelEditor.CreateAsync(clientId, new ChannelCreateRequest(
@@ -331,33 +426,19 @@ public sealed class AutomationChangeService(
                     PeerRoutingPolicy = GetString(root, "peerRoutingPolicy"),
                     Tags = GetStringArray(root, "tags") ?? [],
                     SecurityGroupId = GetString(root, "securityGroupId")
-                }, cancellationToken);
+                }, cancellationToken, onCommitted);
                 break;
             case "channel.delete":
-                await channelEditor.DeleteAsync(clientId, channelId!, cancellationToken);
+                await channelEditor.DeleteAsync(clientId, channelId!, cancellationToken, onCommitted);
                 break;
             case "mapping.create":
                 await channelEditor.CreateMappingAsync(clientId, new MappingCreateRequest(
-                    GetString(root, "targetClientId")!, GetString(root, "targetChannelId")!), cancellationToken);
+                    GetString(root, "targetClientId")!, GetString(root, "targetChannelId")!), cancellationToken, onCommitted);
                 break;
             case "channel.security":
-                var existing = runtime.Configuration.Clients.TryGetValue(clientId, out var owner)
-                    ? owner.Channels.SingleOrDefault(channel => channel.ChannelId == channelId)
-                    : null;
-                if (existing is null) throw new InvalidOperationException($"Channel {clientId}/{channelId} was not found.");
-                await channelEditor.UpdateAsync(clientId, channelId!, new ChannelUpdateRequest(
-                    existing.DisplayName, existing.Enabled, existing.ListenAddress, existing.ListenPort,
-                    existing.TargetHost, existing.TargetPort, existing.MaxConnections, existing.TargetConnectTimeoutSeconds)
-                {
-                    TransportProtocol = existing.TransportProtocol,
-                    UdpIdleTimeoutSeconds = existing.UdpIdleTimeoutSeconds,
-                    AuthorizedClientsOnly = existing.AuthorizedClientsOnly,
-                    EndToEndEncryptionEnabled = GetBool(root, "endToEndEncryptionEnabled"),
-                    PeerRoutingPolicy = existing.PeerRoutingPolicy,
-                    AccessSecret = existing.AccessSecret,
-                    SecurityGroupId = existing.SecurityGroupId,
-                    Tags = existing.Tags
-                }, cancellationToken);
+                await channelEditor.SetChannelEncryptionAsync(clientId, channelId!,
+                    GetBool(root, "endToEndEncryptionEnabled") ?? throw new InvalidOperationException("Encryption value is required."),
+                    cancellationToken, onCommitted);
                 break;
             case "credential.delete":
                 throw new InvalidOperationException("credential.delete 需要在管理页面执行：自动化接口只负责提交申请，凭据写入与删除始终由管理员在页面完成。");
@@ -367,9 +448,7 @@ public sealed class AutomationChangeService(
     }
 
     /// <summary>
-    /// 启动对账。apply 中间崩溃后：目标已达期望则补落 applied；否则回退 approved。
-    /// 没有这一步，重试会撞上既有校验（Channel ID already exists / Channel was not found），
-    /// 申请会永久卡在 approved，而配置其实已经生效。
+    /// 启动对账只认可同一申请持久化的执行结果。缺少证明时需要管理员重新核对。
     /// </summary>
     public async Task ReconcileAsync(CancellationToken cancellationToken)
     {
@@ -379,80 +458,16 @@ public sealed class AutomationChangeService(
             var applying = await store.ListApplyingChangesAsync(cancellationToken);
             foreach (var request in applying)
             {
-                var reached = ReachableState(request);
-                if (reached)
-                {
-                    await store.TransitionChangeAsync(request.ChangeRequestId, ChangeState.Applied, [ChangeState.Applying], "reconciler", null,
-                        DateTimeOffset.UtcNow, cancellationToken, requireUnexpired: false);
-                    logger.LogWarning("Automation change {ChangeRequestId} was reconciled to applied after a restart.", request.ChangeRequestId);
-                }
-                else
-                {
-                    await store.TransitionChangeAsync(request.ChangeRequestId, ChangeState.Approved, [ChangeState.Applying], "reconciler",
-                        "执行在配置写入前中断，已回退为已批准，可重试。", DateTimeOffset.UtcNow, cancellationToken, requireUnexpired: false);
-                    logger.LogWarning("Automation change {ChangeRequestId} was rolled back to approved after a restart.", request.ChangeRequestId);
-                }
+                var outcome = request.ExecutionOutcome ?? ChangeState.Approved;
+                var failure = request.ExecutionOutcome.HasValue
+                    ? request.ExecutionFailure
+                    : "无法确认中断的执行是否写入配置。请核对当前配置后再决定是否重试。";
+                await store.TransitionChangeAsync(request.ChangeRequestId, outcome, [ChangeState.Applying], "reconciler",
+                    failure, DateTimeOffset.UtcNow, cancellationToken, requireUnexpired: false);
+                logger.LogWarning("Automation change {ChangeRequestId} was reconciled to {Outcome} after a restart.", request.ChangeRequestId, outcome);
             }
         }
-        finally
-        {
-            writeLock.Gate.Release();
-        }
-    }
-
-    private bool ReachableState(ChangeRequest request)
-    {
-        var parts = request.TargetKey.Split('/');
-        var clientId = parts[0];
-        var channelId = parts.Length > 1 ? parts[1] : null;
-        var clients = runtime.Configuration.Clients;
-        switch (request.Type)
-        {
-            case "client.create" or "client.delete":
-                return request.Type == "client.create" ? clients.ContainsKey(clientId) : !clients.ContainsKey(clientId);
-
-            case "channel.create" or "channel.delete":
-                if (channelId is null) return false;
-                if (!clients.TryGetValue(clientId, out var owner))
-                    return request.Type == "channel.delete";
-                return request.Type == "channel.delete"
-                    ? owner.Channels.All(channel => channel.ChannelId != channelId)
-                    : owner.Channels.Any(channel => channel.ChannelId == channelId);
-
-            case "channel.security":
-            {
-                // 切换型目标不能只看「通道存在」：崩溃发生在写入前时通道也在，
-                // 会被误判为已生效而吞掉这次加密开关变更。必须比对期望布尔值与实际值。
-                if (!clients.TryGetValue(clientId, out var securedClient) || channelId is null) return false;
-                var channel = securedClient.Channels.SingleOrDefault(item => item.ChannelId == channelId);
-                if (channel is null) return false;
-                if (!bool.TryParse(GetExpectedSecurityValue(request.PayloadJson), out var expected)) return false;
-                return channel.EndToEndEncryptionEnabled == expected;
-            }
-
-            case "mapping.create":
-                return clients.TryGetValue(clientId, out var caller) && channelId is not null &&
-                       caller.OutboundMappings.Any(mapping => mapping.MappingId == channelId);
-
-            default:
-                return false;
-        }
-    }
-
-    private static string? GetExpectedSecurityValue(string payloadJson)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(payloadJson);
-            return document.RootElement.TryGetProperty("endToEndEncryptionEnabled", out var value) &&
-                   value.ValueKind is JsonValueKind.True or JsonValueKind.False
-                ? value.GetBoolean().ToString()
-                : null;
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
+        finally { writeLock.Gate.Release(); }
     }
 
     private async Task TryAuditAsync(string eventType, string outcome, Guid changeRequestId, string? actor, CancellationToken cancellationToken,

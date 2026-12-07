@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
@@ -155,8 +156,31 @@ public sealed class MultiServerAgentTests
             Assert.Equal("primary", Assert.Single(AgentProcessConfigurationLoader.Load(newPath).Servers).ProfileId);
             Assert.Equal(secret, Assert.Single(AgentProcessConfigurationLoader.Load(newPath).Servers).Secret);
             Assert.Equal(oldBytes, await File.ReadAllBytesAsync(oldPath, deadline.Token));
+            var backup = new FileInfo(newPath + ".legacy");
+            await File.WriteAllBytesAsync(backup.FullName, oldBytes, deadline.Token);
+            string? oldSecurity = null;
+            if (OperatingSystem.IsWindows())
+                oldSecurity = backup.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+            else File.SetUnixFileMode(backup.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead);
+
             var accepted = await RunToolAsync(agentAssembly, ["--config", newPath, "--check-config"], deadline.Token);
             Assert.Equal(0, accepted.ExitCode);
+            var state = Path.Combine(directory.FullName, "state");
+            Assert.False(Directory.Exists(state));
+            if (OperatingSystem.IsWindows())
+                Assert.Equal(oldSecurity, backup.GetAccessControl().GetSecurityDescriptorSddlForm(AccessControlSections.Access));
+            else Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.OtherRead, File.GetUnixFileMode(backup.FullName));
+
+            var fingerprint = await RunToolAsync(agentAssembly, ["--config", newPath, "--show-e2e-fingerprint"], deadline.Token);
+            Assert.True(fingerprint.ExitCode == 0, fingerprint.Stderr);
+            Assert.Matches("^[0-9A-F]{64}$", fingerprint.Stdout.Trim());
+            var profile = Path.Combine(state, "primary");
+            Assert.True(File.Exists(Path.Combine(profile, "identity.pfx")));
+            foreach (var path in new[] { state, profile })
+            {
+                if (OperatingSystem.IsWindows()) Assert.True(new DirectoryInfo(path).GetAccessControl().AreAccessRulesProtected);
+                else Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(path));
+            }
         }
         finally { directory.Delete(recursive: true); }
     }

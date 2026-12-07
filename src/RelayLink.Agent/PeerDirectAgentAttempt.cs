@@ -17,7 +17,8 @@ internal sealed class PeerDirectAgentAttempt
     private readonly ISuspendAwareClock clock;
 
     private long leaseDeadlineMs;
-    private long lastRenewalGrantAtMs;
+    private long renewalSeq;
+    private bool leaseExpired;
     private long lastRenewalSentAtMs;
     private TaskCompletionSource<PeerDirectLeaseGrantMessage>? pendingRenewalTcs;
     private bool disposed;
@@ -57,12 +58,30 @@ internal sealed class PeerDirectAgentAttempt
         }
     }
 
-    public bool IsFirstLeaseValid()
+    public bool IsFirstLeaseValid() => EnsureLeaseValid();
+
+    public bool EnsureLeaseValid()
     {
         lock (sync)
         {
-            return LeaseAnchored && clock.NowMilliseconds() < leaseDeadlineMs && !attemptCts.IsCancellationRequested;
+            if (CheckLease(clock.NowMilliseconds())) return true;
+            if (!leaseExpired) return false;
         }
+        RevokeActive("lease_expired");
+        return false;
+    }
+
+    private bool CheckLease(long now)
+    {
+        if (disposed || !LeaseAnchored || leaseExpired || attemptCts.IsCancellationRequested) return false;
+        if (now < leaseDeadlineMs) return true;
+        leaseExpired = true;
+        return false;
+    }
+
+    public void RequireValidLease()
+    {
+        if (!EnsureLeaseValid()) throw new OperationCanceledException("Direct lease expired.");
     }
 
     public long RemainingLeaseMs
@@ -71,7 +90,7 @@ internal sealed class PeerDirectAgentAttempt
         {
             lock (sync)
             {
-                return LeaseAnchored ? leaseDeadlineMs - clock.NowMilliseconds() : (long)Start.LeaseDurationSeconds * 1000L;
+                return leaseExpired ? 0 : LeaseAnchored ? leaseDeadlineMs - clock.NowMilliseconds() : (long)Start.LeaseDurationSeconds * 1000L;
             }
         }
     }
@@ -84,32 +103,28 @@ internal sealed class PeerDirectAgentAttempt
 
     public void ReceiveLeaseGrant(PeerDirectLeaseGrantMessage grant)
     {
-        if (grant.AttemptSeq != Start.AttemptSeq) return;
+        if (grant.AttemptSeq != Start.AttemptSeq || grant.ConnectionId != Start.Binding.ConnectionId ||
+            grant.LeaseId == Guid.Empty || grant.LeaseDurationMs <= 0) return;
         lock (sync)
         {
-            if (!grant.IsRenewal)
+            var now = clock.NowMilliseconds();
+            if (!CheckLease(now)) return;
+            var duration = Math.Min(grant.LeaseDurationMs, (long)Start.LeaseDurationSeconds * 1000L);
+            if (!grant.IsRenewal && LeaseId == Guid.Empty)
             {
                 LeaseId = grant.LeaseId;
-                var grantedDuration = grant.LeaseDurationMs > 0 ? grant.LeaseDurationMs : (long)Start.LeaseDurationSeconds * 1000L;
-                // First lease deadline cannot exceed firstReadySentMs + leaseDurationMs (clamped from send time).
-                var serverCap = clock.NowMilliseconds() + grantedDuration;
-                if (LeaseAnchored)
-                    leaseDeadlineMs = Math.Min(leaseDeadlineMs, serverCap);
-                else
-                    leaseDeadlineMs = serverCap;
-                lastRenewalGrantAtMs = clock.NowMilliseconds();
-                firstLeaseTcs.TrySetResult(grant);
+                leaseDeadlineMs = Math.Min(leaseDeadlineMs, FirstLeaseStartMs + duration);
+                if (CheckLease(now)) firstLeaseTcs.TrySetResult(grant);
             }
-            else if (grant.LeaseId == LeaseId)
+            else if (grant.IsRenewal && grant.LeaseId == LeaseId && pendingRenewalTcs is { } waiter &&
+                (grant.RenewalSeq == renewalSeq || !Start.ConfirmFirstLease && grant.RenewalSeq == 0))
             {
-                var now = clock.NowMilliseconds();
-                var duration = grant.LeaseDurationMs > 0 ? grant.LeaseDurationMs : (long)Start.LeaseDurationSeconds * 1000L;
-                var anchor = lastRenewalSentAtMs > 0 ? Math.Min(lastRenewalSentAtMs, now) : now;
-                leaseDeadlineMs = anchor + duration;
-                lastRenewalGrantAtMs = now;
-                pendingRenewalTcs?.TrySetResult(grant);
+                pendingRenewalTcs = null;
+                leaseDeadlineMs = lastRenewalSentAtMs + duration;
+                if (CheckLease(now)) waiter.TrySetResult(grant);
             }
         }
+        EnsureLeaseValid();
     }
 
     public void ReceivePrepare(PeerDirectPrepareMessage prepare)
@@ -179,11 +194,12 @@ internal sealed class PeerDirectAgentAttempt
     public Task<PeerDirectTargetReadyMessage> WaitTargetReadyAsync(CancellationToken ct) =>
         targetReadyTcs.Task.WaitAsync(ct);
 
-    public Task<PeerDirectLeaseGrantMessage> PrepareRenewalWaiter()
+    public Task<PeerDirectLeaseGrantMessage> PrepareRenewalWaiter(out long sequence)
     {
         lock (sync)
         {
             lastRenewalSentAtMs = clock.NowMilliseconds();
+            sequence = ++renewalSeq;
             pendingRenewalTcs = new TaskCompletionSource<PeerDirectLeaseGrantMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
             return pendingRenewalTcs.Task;
         }
@@ -212,18 +228,23 @@ internal static class PeerDirectRelayHelper
         Action abortDirect,
         Action<int>? onToTarget = null,
         Action<int>? onToCaller = null,
-        bool isTargetSide = false)
+        bool isTargetSide = false,
+        Action? ensureLeaseValid = null,
+        TimeSpan? blockedWriteTimeout = null)
     {
         using var relayCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var idle = new RelayIdleWatch(tcpIdleTimeout, relayCts.Token);
         TcpKeepAlive.Enable(localSocket);
+        var writeTimeout = blockedWriteTimeout ?? TimeSpan.FromSeconds(120);
 
         var localToDirect = Task.Run(async () =>
         {
             var buffer = new byte[32 * 1024];
             while (true)
             {
+                ensureLeaseValid?.Invoke();
                 var read = await localSocket.ReceiveAsync(buffer, SocketFlags.None, idle.Token);
+                ensureLeaseValid?.Invoke();
                 if (read == 0)
                 {
                     if ((OperatingSystem.IsWindows() || OperatingSystem.IsLinux() || OperatingSystem.IsMacOS()) && directStream is QuicStream quicStream)
@@ -233,7 +254,9 @@ internal static class PeerDirectRelayHelper
                     idle.Touch();
                     return;
                 }
-                await directStream.WriteAsync(buffer.AsMemory(0, read), idle.Token);
+                using var write = CancellationTokenSource.CreateLinkedTokenSource(idle.Token);
+                write.CancelAfter(writeTimeout);
+                await directStream.WriteAsync(buffer.AsMemory(0, read), write.Token);
                 idle.Touch();
                 if (!isTargetSide) onToTarget?.Invoke(read);
                 else onToCaller?.Invoke(read);
@@ -245,7 +268,9 @@ internal static class PeerDirectRelayHelper
             var buffer = new byte[32 * 1024];
             while (true)
             {
+                ensureLeaseValid?.Invoke();
                 var read = await directStream.ReadAsync(buffer, idle.Token);
+                ensureLeaseValid?.Invoke();
                 if (read == 0)
                 {
                     localSocket.Shutdown(SocketShutdown.Send);
@@ -255,7 +280,10 @@ internal static class PeerDirectRelayHelper
                 var remaining = buffer.AsMemory(0, read);
                 while (!remaining.IsEmpty)
                 {
-                    var sent = await localSocket.SendAsync(remaining, SocketFlags.None, idle.Token);
+                    ensureLeaseValid?.Invoke();
+                    using var write = CancellationTokenSource.CreateLinkedTokenSource(idle.Token);
+                    write.CancelAfter(writeTimeout);
+                    var sent = await localSocket.SendAsync(remaining, SocketFlags.None, write.Token);
                     if (sent == 0) throw new IOException("Local socket closed during direct relay.");
                     remaining = remaining[sent..];
                 }

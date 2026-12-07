@@ -63,7 +63,7 @@ foreach ($currentMode in $modes) {
         }
     }
     if ($currentMode -eq 'FrameworkDependent') {
-        $runtimeConfiguration = Get-Content -LiteralPath $runtimeConfigurationPath -Raw | ConvertFrom-Json
+        $runtimeConfiguration = Get-Content -LiteralPath $runtimeConfigurationPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $frameworkNames = @($runtimeConfiguration.runtimeOptions.frameworks | ForEach-Object { $_.name })
         if ('Microsoft.NETCore.App' -notin $frameworkNames -or 'Microsoft.AspNetCore.App' -notin $frameworkNames) {
             throw 'Framework-dependent Agent must require both Microsoft.NETCore.App and Microsoft.AspNetCore.App.'

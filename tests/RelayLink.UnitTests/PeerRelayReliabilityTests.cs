@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.IO.Pipelines;
 using System.Security.Cryptography;
 using System.Net.Sockets;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using RelayLink.Protocol;
@@ -173,6 +174,225 @@ public sealed class PeerRelayReliabilityTests
         Assert.Equal(("aborted", confirmTarget ? "session_closed" : "client_revoked"), (row.Outcome, row.ReasonCode));
     }
 
+    [Theory]
+    [InlineData(false, true, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, true, true)]
+    public async Task Direct_revocation_settles_final_bytes_and_accounts_for_committed_renewals(
+        bool failRenewal, bool reportFinal, bool commitWhileRevoked)
+    {
+        using var directory = new TestDirectory("relaylink-direct-closing-");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        var runtime = Runtime(directory, 5, 1);
+        var clients = runtime.Configuration.Clients.ToDictionary();
+        var visited = clients["visited"];
+        clients["visited"] = visited with { Channels = [visited.Channels.Single() with { PeerRoutingPolicy = PeerRoutingPolicies.PreferDirect }] };
+        runtime.ReplaceConfiguration(runtime.Configuration with
+        {
+            Clients = clients,
+            Server = runtime.Configuration.Server with { PeerDirect = new PeerDirectConfiguration { LeaseDurationSeconds = 1 } }
+        });
+        var audit = new AuditService(runtime, NullLogger<AuditService>.Instance);
+        await audit.StartAsync(token);
+        var metrics = new MetricsRegistry(runtime.Configuration);
+        var registry = new PeerRelayRegistry(runtime, metrics, audit, NullLogger<PeerRelayRegistry>.Instance);
+        var channel = metrics.For("visited", "private");
+
+        (Session Session, Pipe Control) Register(string id)
+        {
+            var config = runtime.Configuration.Clients[id];
+            Assert.True(runtime.Sessions.TryRegister(config, out var session));
+            session.RelayControlReady = true;
+            session.PeerDirectQuicReady = true;
+            session.PeerRoutingPolicySupported = true;
+            session.SetConfigVersion(ConfigurationSnapshotFactory.Create(config, runtime.Configuration, session).Version);
+            session.MarkReady();
+            var control = id == "caller"
+                ? new Pipe(new PipeOptions(pauseWriterThreshold: 1, resumeWriterThreshold: 1))
+                : new Pipe();
+            session.AttachControlWriter(new FrameWriter(control.Writer.AsStream()));
+            return (session, control);
+        }
+        async Task<T> ReceiveAsync<T>(FrameReader reader, FrameType expected)
+        {
+            var frame = await reader.ReadAsync(8192, token);
+            Assert.Equal(expected, frame?.Type);
+            return JsonProtocolSerializer.Deserialize<T>(frame!.Payload.Span);
+        }
+        Task SendAsync<T>(Session sender, FrameType type, T value) =>
+            registry.HandleDirectFrameAsync(sender, new Frame(type, JsonProtocolSerializer.Serialize(value)), token);
+
+        var (caller, callerPipe) = Register("caller");
+        var (target, targetPipe) = Register("visited");
+        var callerControl = new FrameReader(callerPipe.Reader.AsStream());
+        var targetControl = new FrameReader(targetPipe.Reader.AsStream());
+        try
+        {
+            await registry.RequestAsync(caller, new PeerOpenRequestMessage(Guid.NewGuid(), "visited-private"), token);
+            var targetStart = await ReceiveAsync<PeerDirectStartMessage>(targetControl, FrameType.PeerDirectStart);
+            var candidates = new PeerDirectCandidatesMessage(targetStart.Binding.ConnectionId, targetStart.Binding.AttemptId,
+                targetStart.AttemptSeq, [new("192.168.50.20", 20330, "host", "udp")]);
+            var forwarding = SendAsync(target, FrameType.PeerDirectCandidates, candidates);
+            Assert.False(forwarding.IsCompleted);
+            var start = await ReceiveAsync<PeerDirectStartMessage>(callerControl, FrameType.PeerDirectStart);
+            var forwarded = await ReceiveAsync<PeerDirectCandidatesMessage>(callerControl, FrameType.PeerDirectCandidates);
+            Assert.Equal(candidates.Candidates, forwarded.Candidates);
+            await forwarding;
+            var ready = new PeerDirectReadyMessage(start.Binding, start.AttemptSeq, new string('B', 64), PeerTransportPaths.DirectQuic);
+            await SendAsync(caller, FrameType.PeerDirectReady, ready);
+            await SendAsync(target, FrameType.PeerDirectReady, ready);
+            var grant = await ReceiveAsync<PeerDirectLeaseGrantMessage>(callerControl, FrameType.PeerDirectLeaseGrant);
+            await ReceiveAsync<PeerDirectLeaseGrantMessage>(targetControl, FrameType.PeerDirectLeaseGrant);
+            var prepare = await ReceiveAsync<PeerDirectPrepareMessage>(targetControl, FrameType.PeerDirectPrepare);
+            await SendAsync(target, FrameType.PeerDirectTargetReady,
+                new PeerDirectTargetReadyMessage(start.Binding, start.AttemptSeq, prepare.HandshakeId, prepare.PreparationId));
+            await ReceiveAsync<PeerDirectTargetReadyMessage>(callerControl, FrameType.PeerDirectTargetReady);
+            if (failRenewal)
+            {
+                await using var connection = new SqliteConnection($"Data Source={runtime.Configuration.Server.Audit!.FilePath}");
+                await connection.OpenAsync(token);
+                await using var trigger = connection.CreateCommand();
+                trigger.CommandText = """
+                    CREATE TRIGGER fail_renewal BEFORE UPDATE OF expires_at_utc ON direct_lease_occupancy
+                    WHEN NEW.state = 'active'
+                    BEGIN SELECT RAISE(ABORT, 'simulated renewal write failure'); END;
+                    """;
+                await trigger.ExecuteNonQueryAsync(token);
+                await SendAsync(caller, FrameType.PeerDirectLeaseRenew, new PeerDirectLeaseRenewMessage(
+                    grant.ConnectionId, grant.AttemptId, grant.AttemptSeq, grant.LeaseId, 100, 50, 1));
+            }
+            else if (commitWhileRevoked)
+            {
+                await runtime.AuditWriteLock.WaitAsync(token);
+                Task renewal;
+                try
+                {
+                    renewal = SendAsync(caller, FrameType.PeerDirectLeaseRenew, new PeerDirectLeaseRenewMessage(
+                        grant.ConnectionId, grant.AttemptId, grant.AttemptSeq, grant.LeaseId, 300, 200, 1));
+                    Assert.False(renewal.IsCompleted);
+                    Assert.True(registry.TryDisconnect("visited", "private", grant.ConnectionId));
+                }
+                finally { runtime.AuditWriteLock.Release(); }
+
+                await renewal.WaitAsync(token);
+                var accounted = channel.Snapshot();
+                Assert.Equal((300L, 200L), (accounted.PeerDirectBytesToTarget, accounted.PeerDirectBytesToCaller));
+            }
+            else Assert.True(registry.TryDisconnect("visited", "private", grant.ConnectionId));
+
+            var revoke = await ReceiveAsync<PeerDirectRevokeMessage>(callerControl, FrameType.PeerDirectRevoke);
+            Assert.Equal(grant.ConnectionId, revoke.ConnectionId);
+            Assert.Empty(registry.ListConnections("visited", "private"));
+            Assert.Equal(1, runtime.GlobalConnectionLimit.Held);
+            Assert.False(runtime.GlobalConnectionLimit.TryAcquire());
+            Assert.Equal(1, runtime.ClientConnectionLimits["caller"].Held);
+            await SendAsync(caller, FrameType.PeerDirectLeaseRenew, new PeerDirectLeaseRenewMessage(
+                grant.ConnectionId, grant.AttemptId, grant.AttemptSeq, grant.LeaseId, 90, 10, 1));
+            if (reportFinal)
+            {
+                var final = new PeerDirectClosedMessage(grant.ConnectionId, grant.AttemptId, grant.AttemptSeq,
+                    "closed", 1200, 800, commitWhileRevoked ? 2 : 0);
+                await SendAsync(caller, FrameType.PeerDirectClosed, final);
+                Assert.Equal(1, runtime.GlobalConnectionLimit.Held);
+                await SendAsync(target, FrameType.PeerDirectClosed, final with { BytesToTarget = 0, BytesToCaller = 0, ReportSeq = 0 });
+            }
+
+            AuditPage closed;
+            do
+            {
+                closed = await audit.ReadAsync(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow,
+                    "peer_connection_closed", null, 1, 10, token);
+                if (closed.Total == 0) await Task.Delay(10, token);
+            } while (closed.Total == 0);
+            var row = Assert.Single(closed.Events);
+            Assert.Equal(0, runtime.GlobalConnectionLimit.Held);
+            Assert.Equal(0, runtime.ClientConnectionLimits["caller"].Held);
+            Assert.Equal(reportFinal, row.BytesReportedAuthoritative);
+            if (reportFinal)
+            {
+                Assert.Equal((1200L, 800L), (row.BytesToTarget, row.BytesToCaller));
+                await using var connection = new SqliteConnection($"Data Source={runtime.Configuration.Server.Audit!.FilePath}");
+                await connection.OpenAsync(token);
+                await using var select = connection.CreateCommand();
+                select.CommandText = "SELECT last_report_seq, last_bytes_to_target, last_bytes_to_caller FROM direct_lease_occupancy WHERE connection_id = $id;";
+                select.Parameters.AddWithValue("$id", grant.ConnectionId.ToString());
+                await using var reader = await select.ExecuteReaderAsync(token);
+                Assert.True(await reader.ReadAsync(token));
+                Assert.Equal(commitWhileRevoked ? 2L : 0L, reader.GetInt64(0));
+                Assert.Equal((1200L, 800L), (reader.GetInt64(1), reader.GetInt64(2)));
+                var totals = channel.Snapshot();
+                while (totals.PeerDirectBytesToTarget < 1200 || totals.PeerDirectBytesToCaller < 800)
+                {
+                    await Task.Delay(5, token);
+                    totals = channel.Snapshot();
+                }
+                Assert.Equal((1200L, 800L), (totals.PeerDirectBytesToTarget, totals.PeerDirectBytesToCaller));
+            }
+            if (failRenewal) Assert.Equal("lease_storage_unavailable", row.ReasonCode);
+            Assert.True(caller.IsReady);
+            Assert.False(caller.LifetimeToken.IsCancellationRequested);
+            Assert.True(target.IsReady);
+        }
+        finally
+        {
+            registry.CancelSession(caller.SessionId);
+            await callerPipe.Reader.CompleteAsync();
+            await targetPipe.Reader.CompleteAsync();
+        }
+    }
+
+    [Fact]
+    public async Task All_recovered_rows_hold_quota_and_expiry_releases_it_during_audit_retry()
+    {
+        using var directory = new TestDirectory("relaylink-direct-recovered-debt-");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var token = deadline.Token;
+        var original = Runtime(directory, 5, 2);
+        var originalAudit = new AuditService(original, NullLogger<AuditService>.Instance);
+        await originalAudit.StartAsync(token);
+        var originalStore = new DirectLeaseStore(original, NullLogger<DirectLeaseStore>.Instance);
+        for (var i = 0; i < 2; i++)
+        {
+            var id = Guid.NewGuid();
+            await originalStore.CommitFirstLeaseAsync(id, "caller", "visited", "private", "visited-private",
+                Guid.NewGuid(), Guid.NewGuid(), PeerDirectModes.QuicEncrypted, true, 1,
+                new AuditEvent("peer_connection_opened", "success") { ConnectionId = id }, token);
+        }
+
+        var runtime = Runtime(directory, 5, 1);
+        var audit = new AuditService(runtime, NullLogger<AuditService>.Instance);
+        await audit.StartAsync(token);
+        var registry = new PeerRelayRegistry(runtime, new MetricsRegistry(runtime.Configuration), audit, NullLogger<PeerRelayRegistry>.Instance);
+        await registry.AcquireRecoveredLeasesAsync(token);
+        Assert.Equal(2, runtime.GlobalConnectionLimit.Held);
+        Assert.Equal(2, runtime.ClientConnectionLimits["caller"].Held);
+        Assert.False(runtime.GlobalConnectionLimit.TryAcquire());
+
+        await runtime.AuditWriteLock.WaitAsync(token);
+        try
+        {
+            registry.StartRecoveredLeaseSettlements(token);
+            while (runtime.GlobalConnectionLimit.Held > 0) await Task.Delay(10, token);
+            Assert.True(runtime.GlobalConnectionLimit.TryAcquire());
+            runtime.GlobalConnectionLimit.Release();
+            Assert.Equal(0, runtime.ClientConnectionLimits["caller"].Held);
+        }
+        finally
+        {
+            runtime.AuditWriteLock.Release();
+        }
+        AuditPage closed;
+        do
+        {
+            closed = await audit.ReadAsync(DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow,
+                "peer_connection_closed", null, 1, 10, token);
+            if (closed.Total < 2) await Task.Delay(10, token);
+        } while (closed.Total < 2);
+        Assert.All(closed.Events, row => Assert.Equal("server_restart_lease_expired", row.ReasonCode));
+    }
+
     [Fact]
     public void Published_snapshot_cache_is_scoped_to_target_configuration_and_protocol_version()
     {
@@ -190,6 +410,20 @@ public sealed class PeerRelayReliabilityTests
             ConfigurationSnapshotFactory.Create(caller, first, 4, mappingEncryptionStatus: true).Version);
         Assert.Same(warm.Snapshot, ConfigurationSnapshotFactory.Create(caller, first).Snapshot);
         Assert.NotSame(warm.Snapshot, ConfigurationSnapshotFactory.Create(caller, first, 3).Snapshot);
+        var negotiatedClients = first.Clients.ToDictionary();
+        var negotiatedTarget = negotiatedClients["visited"];
+        negotiatedClients["visited"] = negotiatedTarget with
+        {
+            Channels = [negotiatedTarget.Channels[0] with { PeerRoutingPolicy = PeerRoutingPolicies.PreferDirect }]
+        };
+        var negotiatedConfiguration = first with { Clients = negotiatedClients };
+        var oldV5 = ConfigurationSnapshotFactory.Create(caller, negotiatedConfiguration, 5);
+        var updatedV5 = ConfigurationSnapshotFactory.Create(caller, negotiatedConfiguration, 5, peerRoutingPolicySupported: true);
+        Assert.Null(Assert.Single(oldV5.Snapshot.OutboundMappings).PeerRoutingPolicy);
+        Assert.Equal(PeerRoutingPolicies.PreferDirect, Assert.Single(updatedV5.Snapshot.OutboundMappings).PeerRoutingPolicy);
+        Assert.Equal(warm.Version, oldV5.Version);
+        Assert.NotEqual(updatedV5.Version, oldV5.Version);
+        Assert.Same(oldV5.Snapshot, ConfigurationSnapshotFactory.Create(caller, negotiatedConfiguration, 5).Snapshot);
         var clients = first.Clients.ToDictionary();
         var target = clients["visited"];
         clients["visited"] = target with { Channels = [target.Channels[0] with { TransportProtocol = "udp" }] };

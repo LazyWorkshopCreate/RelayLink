@@ -55,6 +55,74 @@ public sealed class UpdateReleaseTests
     }
 
     [Fact]
+    public async Task Match_server_isolates_a_missing_newer_manifest()
+    {
+        const string current = "1.0.0";
+        using var github = new GitHubReleaseClient(new() { AgentTargetPolicy = "matchServer" }, new UpdateHttpStub((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/releases/latest")) return Task.FromResult(Json(Release("1.1.0", [2])));
+            if (path.EndsWith("/tags/v" + current)) return Task.FromResult(Json(Release(current, [1])));
+            if (path.Contains("/v1.1.0/")) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Manifest(current, [1])) });
+        }));
+        var result = await github.CheckAsync(current, TestContextToken);
+        Assert.Null(result.Latest);
+        Assert.Equal(current, result.AgentTarget?.Version);
+        Assert.Equal("ready", result.AgentCheckState);
+    }
+
+    [Fact]
+    public async Task Match_server_keeps_agent_alignment_when_latest_metadata_fails()
+    {
+        const string current = "1.0.0";
+        using var github = new GitHubReleaseClient(new() { AgentTargetPolicy = "matchServer" }, new UpdateHttpStub((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/releases/latest"))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            if (path.EndsWith("/tags/v" + current)) return Task.FromResult(Json(Release(current, [1])));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Manifest(current, [1])) });
+        }));
+        var result = await github.CheckAsync(current, TestContextToken);
+        Assert.Null(result.Latest);
+        Assert.Equal("upstream_error", result.LatestError);
+        Assert.Equal("ready", result.AgentCheckState);
+        Assert.Equal(current, result.AgentTarget?.Version);
+    }
+
+    [Fact]
+    public async Task Match_server_reports_latest_when_alignment_asset_and_digest_are_both_missing()
+    {
+        const string current = "1.0.0";
+        var incomplete = Encoding.UTF8.GetBytes(string.Join("\n", Encoding.UTF8.GetString(Manifest(current, [1])).Split('\n').Skip(1)));
+        using var github = new GitHubReleaseClient(new() { AgentTargetPolicy = "matchServer" }, new UpdateHttpStub((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/releases/latest")) return Task.FromResult(Json(Release("1.1.0", [2])));
+            if (path.EndsWith("/tags/v" + current))
+                return Task.FromResult(Json(new
+                {
+                    tag_name = "v" + current, draft = false, prerelease = false,
+                    assets = UpdateAssets.ForVersion(current).Skip(1).Append("SHA256SUMS").Select(name => new
+                    {
+                        name, size = name == "SHA256SUMS" ? incomplete.Length : 1,
+                        browser_download_url = $"https://github.com/{Repo}/releases/download/v{current}/{name}"
+                    })
+                }));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(path.Contains("/v1.0.0/") ? incomplete : Manifest("1.1.0", [2]))
+            });
+        }));
+        var result = await github.CheckAsync(current, TestContextToken);
+        Assert.Equal("1.1.0", result.Latest?.Version);
+        Assert.Null(result.LatestError);
+        Assert.Null(result.AgentTarget);
+        Assert.Equal("invalid_manifest", result.AgentCheckState);
+    }
+
+    [Fact]
     public async Task StableNotFoundIsSeparatedFromMissingServerTag()
     {
         using var github = new GitHubReleaseClient(new(), new UpdateHttpStub((request, _) =>
@@ -377,11 +445,14 @@ public sealed class UpdateReleaseTests
     }
 
     [Fact]
-    public void ManifestRejectsDuplicateAndUnrecognizedEntries()
+    public void ManifestAllowsFutureFilesAndRejectsDuplicateOrUnsafeNames()
     {
         var names = UpdateAssets.ForVersion("1.0.0");
         var text = Encoding.UTF8.GetString(Manifest("1.0.0", [1]));
         Assert.Equal(9, GitHubReleaseClient.ParseManifest(text.Replace("  ", " *"), names).Count);
+        var future = new string('A', 64) + "  relaylink_assets.sig\n";
+        Assert.Equal(10, GitHubReleaseClient.ParseManifest(text + "\n  \n" + future, names).Count);
+        Assert.Throws<UpdateFailure>(() => GitHubReleaseClient.ParseManifest(text + "\n" + future + future.ToUpperInvariant(), names));
         Assert.Throws<UpdateFailure>(() => GitHubReleaseClient.ParseManifest(text + text, names));
         Assert.Throws<UpdateFailure>(() => GitHubReleaseClient.ParseManifest(text.Replace(names[0], "../" + names[0]), names));
     }

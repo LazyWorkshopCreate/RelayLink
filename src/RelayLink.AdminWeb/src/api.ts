@@ -3,7 +3,11 @@ export const fmt = (n: number) =>
         ? `${n || 0} B`
         : n < 1048576
           ? `${(n / 1024).toFixed(1)} KiB`
-          : `${(n / 1048576).toFixed(1)} MiB`;
+          : n < 1073741824
+            ? `${(n / 1048576).toFixed(1)} MiB`
+            : n < 1099511627776
+              ? `${(n / 1073741824).toFixed(1)} GiB`
+              : `${(n / 1099511627776).toFixed(1)} TiB`;
 
 export const time = (s?: string | null) => (s ? new Date(s).toLocaleString('zh-CN') : '—');
 export const enc = encodeURIComponent;

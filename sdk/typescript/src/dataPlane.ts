@@ -107,12 +107,32 @@ export function connectTcp(entry: EntryDescriptor, connectTimeoutMs = 20000): Pr
 }
 
 /** 单向半关闭：只关闭发送方向，仍可继续接收对端回包。 */
-export function shutdownWrite(socket: Socket): void {
-  try {
-    socket.end();
-  } catch (error) {
-    throw new RelayLinkError(TunnelRejected, `半关闭失败：${String(error)}`);
-  }
+export function shutdownWrite(socket: Socket): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      socket.off("error", onError);
+      socket.off("close", onClose);
+    };
+    const onError = (error: unknown) => {
+      cleanup();
+      reject(new RelayLinkError(TunnelRejected, `半关闭失败：${String(error)}`));
+    };
+    const onClose = () => onError(new Error("socket closed before write completion"));
+    if (socket.destroyed) {
+      onClose();
+      return;
+    }
+    socket.once("error", onError);
+    socket.once("close", onClose);
+    try {
+      socket.end(() => {
+        cleanup();
+        resolve();
+      });
+    } catch (error) {
+      onError(error);
+    }
+  });
 }
 
 function mapSocketError(error: NodeJS.ErrnoException): string {
@@ -179,6 +199,7 @@ export function sendUdp(socket: DgramSocket, payload: Buffer): Promise<void> {
 interface AgentSnapshot {
   servers?: Array<{
     profileId?: string;
+    enabled?: boolean;
     mappings?: Array<{
       enabled?: boolean;
       targetClientId?: string;
@@ -279,8 +300,11 @@ export async function discoverMapping(
   }
 
   const payload = await fetchMappingsJson(dashboardPort);
+  let match: EntryDescriptor | undefined;
+  let matchedProfile: string | undefined;
+  let ambiguous = false;
   for (const server of payload.servers ?? []) {
-    if (profileId && server.profileId !== profileId) continue;
+    if (server.enabled === false || (profileId && server.profileId !== profileId)) continue;
     for (const mapping of server.mappings ?? []) {
       if (mapping.enabled === false) continue;
       if (mapping.targetClientId !== targetClientId) continue;
@@ -289,10 +313,21 @@ export async function discoverMapping(
       if (!address) continue;
       const parsed = parseEndpoint(address);
       if (!parsed) continue;
-      const transport = mapping.transportProtocol === "udp" ? "udp" : "tcp";
-      return new EntryDescriptor(parsed.host, parsed.port, transport);
+      const value = mapping.transportProtocol;
+      const transport = value == null || value === "" ? "tcp" : value;
+      if (transport !== "tcp" && transport !== "udp") {
+        throw new RelayLinkError(ConfigurationDrift, "Agent 映射的 transportProtocol 必须为 tcp 或 udp。");
+      }
+      if (!match) {
+        match = new EntryDescriptor(parsed.host, parsed.port, transport);
+        matchedProfile = server.profileId;
+      } else if (matchedProfile !== server.profileId) {
+        ambiguous = true;
+      }
     }
   }
 
+  if (ambiguous) throw new RelayLinkError(ConfigurationDrift, "多个已启用的服务端连接项匹配该入口；请明确指定 profileId。");
+  if (match) return match;
   throw new RelayLinkError(EntryNotFound, "本机 Agent 没有匹配的授权互访入口。");
 }

@@ -155,7 +155,7 @@ public sealed partial class AgentUpdateCoordinator
         while (true)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            timeout.CancelAfter(downloadReadIdleTimeout ?? TimeSpan.FromSeconds(60));
             var count = await stream.ReadAsync(buffer, timeout.Token);
             if (count == 0) break;
             total += count;

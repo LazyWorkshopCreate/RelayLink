@@ -19,11 +19,13 @@ public sealed class ServerRuntime
 
     public LoadedConfiguration Configuration => Volatile.Read(ref configuration);
     public SessionRegistry Sessions { get; }
-    public SemaphoreSlim GlobalConnectionLimit { get; }
+    public AdjustableConnectionLimit GlobalConnectionLimit { get; }
     public SemaphoreSlim GlobalPendingLimit { get; }
     public ConcurrentDictionary<string, AdjustableConnectionLimit> ClientConnectionLimits { get; } = new(StringComparer.Ordinal);
     public ConcurrentDictionary<string, AdjustableConnectionLimit> ClientPendingLimits { get; } = new(StringComparer.Ordinal);
     public DateTimeOffset StartedAtUtc { get; } = DateTimeOffset.UtcNow;
+    internal SemaphoreSlim AuditAdmission { get; } = new(1024, 1024);
+    internal SemaphoreSlim AuditWriteLock { get; } = new(1, 1);
     public Guid InstanceId { get; } = Guid.NewGuid();
     private int ready;
     public bool IsReady

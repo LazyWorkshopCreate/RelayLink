@@ -96,11 +96,16 @@ public final class EntryDiscovery {
             throw new RelayLinkException(RelayLinkException.ENTRY_NOT_FOUND, "Agent 未返回 servers。");
         }
 
+        EntryDescriptor match = null;
+        Object matchedProfile = null;
+        boolean ambiguous = false;
         for (Object serverObj : servers) {
             if (!(serverObj instanceof Map<?, ?> server)) {
                 continue;
             }
-            if (profileId != null && !profileId.isEmpty() && !profileId.equals(server.get("profileId"))) {
+            Object serverProfile = server.get("profileId");
+            if (Boolean.FALSE.equals(server.get("enabled")) ||
+                    (profileId != null && !profileId.isEmpty() && !profileId.equals(serverProfile))) {
                 continue;
             }
             Object mappingsObj = server.get("mappings");
@@ -129,10 +134,20 @@ public final class EntryDiscovery {
                     continue;
                 }
                 Object transportObj = mapping.get("transportProtocol");
-                String transport = (transportObj instanceof String s && !s.isEmpty()) ? s : "tcp";
-                return EntryDescriptor.of(endpoint.host(), endpoint.port(), transport);
+                Object transport = transportObj == null || "".equals(transportObj) ? "tcp" : transportObj;
+                if (!"tcp".equals(transport) && !"udp".equals(transport)) {
+                    throw new RelayLinkException(RelayLinkException.CONFIGURATION_DRIFT, "Agent 映射的 transportProtocol 必须为 tcp 或 udp。");
+                }
+                if (match == null) {
+                    match = EntryDescriptor.of(endpoint.host(), endpoint.port(), (String) transport);
+                    matchedProfile = serverProfile;
+                } else if (!java.util.Objects.equals(matchedProfile, serverProfile)) {
+                    ambiguous = true;
+                }
             }
         }
+        if (ambiguous) throw new RelayLinkException(RelayLinkException.CONFIGURATION_DRIFT, "多个已启用的服务端连接项匹配该入口；请明确指定 profileId。");
+        if (match != null) return match;
 
         throw new RelayLinkException(RelayLinkException.ENTRY_NOT_FOUND, "本机 Agent 没有匹配的授权互访入口。");
     }

@@ -78,15 +78,15 @@ namespace RelayLink.Sdk
                 if (root is null || !root.TryGetValue("servers", out var serversObj) || !(serversObj is List<object?> servers))
                     throw new RelayLinkException(RelayLinkErrorCodes.EntryNotFound, "Agent 未返回 servers。");
 
+                EntryDescriptor? match = null;
+                string? matchedProfile = null;
+                var ambiguous = false;
                 foreach (var serverObj in servers)
                 {
                     if (!(serverObj is Dictionary<string, object?> server)) continue;
-                    if (!string.IsNullOrEmpty(profileId))
-                    {
-                        if (!server.TryGetValue("profileId", out var profileObj) || !(profileObj is string serverProfile) ||
-                            !string.Equals(serverProfile, profileId, StringComparison.Ordinal))
-                            continue;
-                    }
+                    if (server.TryGetValue("enabled", out var serverEnabled) && serverEnabled is false) continue;
+                    var serverProfile = server.TryGetValue("profileId", out var profileObj) ? profileObj as string : null;
+                    if (!string.IsNullOrEmpty(profileId) && !string.Equals(serverProfile, profileId, StringComparison.Ordinal)) continue;
                     if (!server.TryGetValue("mappings", out var mappingsObj) || !(mappingsObj is List<object?> mappings)) continue;
                     foreach (var mappingObj in mappings)
                     {
@@ -97,12 +97,20 @@ namespace RelayLink.Sdk
                         if (!mapping.TryGetValue("localAddress", out var addressObj) || !(addressObj is string value) ||
                             string.IsNullOrWhiteSpace(value)) continue;
                         if (!TryParseEndpoint(value, out var host, out var port)) continue;
-                        var transport = mapping.TryGetValue("transportProtocol", out var transportObj) &&
-                            transportObj is string tp && !string.IsNullOrWhiteSpace(tp)
-                            ? tp : "tcp";
-                        return new EntryDescriptor(host, port, transport);
+                        mapping.TryGetValue("transportProtocol", out var transportValue);
+                        var transport = transportValue is null or "" ? "tcp" : transportValue as string;
+                        if (transport is not ("tcp" or "udp"))
+                            throw new RelayLinkException(RelayLinkErrorCodes.ConfigurationDrift, "Agent 映射的 transportProtocol 必须为 tcp 或 udp。");
+                        if (match is null)
+                        {
+                            match = new EntryDescriptor(host, port, transport);
+                            matchedProfile = serverProfile;
+                        }
+                        else if (!string.Equals(matchedProfile, serverProfile, StringComparison.Ordinal)) ambiguous = true;
                     }
                 }
+                if (ambiguous) throw new RelayLinkException(RelayLinkErrorCodes.ConfigurationDrift, "多个已启用的服务端连接项匹配该入口；请明确指定 profileId。");
+                if (match is not null) return match;
             }
 
             throw new RelayLinkException(RelayLinkErrorCodes.EntryNotFound,

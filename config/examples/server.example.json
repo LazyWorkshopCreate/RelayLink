@@ -1,5 +1,11 @@
 {
   "schemaVersion": 1,
+  "peerDirect": {
+    "enabled": true,
+    "allowedCidrs": ["192.168.99.0/24", "fd00:1234::/64"],
+    "allowedPortRanges": ["1024-65535"],
+    "stunListenPort": 0
+  },
   "update": {
     "enabled": true,
     "repository": "LazyWorkshopCreate/RelayLink",

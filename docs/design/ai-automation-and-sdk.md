@@ -222,7 +222,7 @@ sequenceDiagram
 
 - **稳定错误码（22 个 HTTP 自动化码 + `automation_disabled`）**：`unauthenticated`、`proof_invalid`、`proof_replayed`、`token_expired`、`token_revoked`、`scope_insufficient`、`pairing_not_found`、`pairing_denied`、`pairing_expired`、`pairing_locked`、`pairing_already_completed`、`pending_capacity_exceeded`、`rate_limited`、`validation_failed`、`unknown_field`、`not_found`、`conflict`、`requires_change_request`、`change_request_not_approved`、`audit_unavailable`、`storage_unavailable`、`unsupported_api_version`、`automation_disabled`（详见 `contract/errors.json`）。
 
-### 6.2 端点清单
+### 6.2 已交付端点清单
 
 | 方法 | 路径 | 证明 | scope | 级别 |
 |---|---|---|---|---|
@@ -236,18 +236,9 @@ sequenceDiagram
 | GET | `/version` | 令牌 | `server.read` | A |
 | GET | `/overview` | 令牌 | `server.read` | A |
 | GET | `/clients` | 令牌 | `clients.read` | A |
-| GET | `/clients/{clientId}` | 令牌 | `clients.read` | A |
-| PATCH | `/clients/{clientId}` | 令牌 | `clients.write` | B |
 | GET | `/clients/{clientId}/channels` | 令牌 | `channels.read` | A |
 | PATCH | `/clients/{clientId}/channels/{channelId}` | 令牌 | `channels.write` | B |
 | GET | `/clients/{clientId}/mappings` | 令牌 | `mappings.read` | A |
-| DELETE | `/clients/{clientId}/mappings/{mappingId}` | 令牌 | `mappings.write` | B |
-| GET | `/security-groups` | 令牌 | `security.read` | A |
-| POST | `/security-groups` | 令牌 | `security.write` | B |
-| PUT | `/security-groups/{id}` | 令牌 | `security.write` | B |
-| DELETE | `/security-groups/{id}` | 令牌 | `security.write` | B（被引用时 `conflict`） |
-| GET | `/audit` | 令牌 | `audit.read` | A |
-| GET | `/history` | 令牌 | `history.read` | A |
 | POST | `/change-requests` | 令牌 | 按类型 | C |
 | GET | `/change-requests` | 令牌 | `changes.read` | A |
 | GET | `/change-requests/{id}` | 令牌 | `changes.read` | A |
@@ -255,14 +246,14 @@ sequenceDiagram
 
 说明：
 
-- `/version` 为新增端点（`/api/v1/overview` 不含服务端产品版本）；`/overview` 对应需求中的服务端运行快照；`POST /security-groups` 独立支持安全组创建；客户端整体 `enabled` 影响全部通道，不在 B 类白名单内。
-- 固定 scope 集合（14 个）：`server.read`、`clients.read`、`clients.write`、`channels.read`、`channels.write`、`mappings.read`、`mappings.write`、`security.read`、`security.write`、`audit.read`、`history.read`、`changes.read`、`changes.write`、`credentials.delete`（写 scope 隐含同名读 scope；`credentials.delete` 当前无端点，仅作未来受控路径保留）。`whoami` 不要求 scope。
+- `/version` 查询产品版本，`/overview` 查询服务端运行快照。未来范围包括单客户端查询和局部修改、映射删除、四个安全组管理方法、审计查询与历史查询。
+- 配对支持 `server.read`、`clients.read`、`channels.read`、`channels.write`、`mappings.read`、`changes.read`、`changes.write`。写 scope 隐含同名读 scope，`whoami` 仅需令牌。
 
 ### 6.3 B 类受控写入
 
-- **字段白名单**：使用 `PATCH`，未列入字段一律 `unknown_field` 拒绝，避免既有整包 `PUT` 的隐式覆盖风险。可改字段仅限：`displayName`、`tags`、通道级 `enabled`、`maxConnections`、`maxPendingConnections`、`targetConnectTimeoutSeconds`、`udpIdleTimeoutSeconds`、安全组 `name` 与 `entries`。
+- **字段白名单**：使用 `PATCH`，未列入字段一律 `unknown_field` 拒绝，避免既有整包 `PUT` 的隐式覆盖风险。当前通道 PATCH 可修改 `displayName`、`tags`、`enabled`、`maxConnections`、`targetConnectTimeoutSeconds` 和 `udpIdleTimeoutSeconds`。`tags` 数组元素须为字符串。
 - **锁定字段与自保护**：加密开关、`authorizedClientsOnly`、`transportProtocol`、`applicationProtocol`、`targetHost`、`targetPort`、`accessSecret`、`securityGroupId` 绑定不得经 B 类修改。且禁止通过自动化接口停用或删除承载自动化自身的接入通道或其映射（返回 `conflict` 要求改走管理页面），避免 CLI 自断链路。
-- **锁、幂等与无变化跳过**：写入在 `ConfigurationWriteLock` 内执行；必须携带非空 UUID `Idempotency-Key`（同键不同载荷返回 `conflict`，同键重放返回首次结果），响应头带 `X-RelayLink-Operation-Id` 与 `X-RelayLink-Audit-Status`。若 `PATCH` 未实际改动任何字段，直接返回成功且跳过快照下发与连接撤销。
+- **锁、幂等与无变化跳过**：写入在 `ConfigurationWriteLock` 内执行；必须携带非空 UUID `Idempotency-Key`（同键不同载荷返回 `conflict`，同一授权内同键重放等待并返回首次终态），响应头带 `X-RelayLink-Operation-Id` 与 `X-RelayLink-Audit-Status`。若 `PATCH` 未实际改动任何字段，直接返回成功且跳过快照下发与连接撤销。
 
 ### 6.4 C 类结构性变更申请
 
@@ -286,8 +277,8 @@ sequenceDiagram
 ```
 
 - **首期支持类型**：`client.create`、`client.delete`、`channel.create`、`channel.delete`、`mapping.create`、`channel.security`（仅覆盖既有 `PUT` 允许的 `EndToEndEncryptionEnabled`，修改 `AuthorizedClientsOnly` 仍需删通道重建）。`credential.delete` 已移除——凭据写入与删除永不经自动化接口，载荷含秘密字段即以 `validation_failed` 拒绝并写审计。
-- **状态机与执行模型**：提交时立即复用编辑器校验但不落盘，通过后置 `pending`。状态流转：`pending → approved`、`approved → applying → applied`、`pending → rejected`、`approved → rejected`（允许放弃持续失败的申请）、`pending → cancelled`、`pending/approved → expired`（缺省 24 小时）。批准与拒绝只在管理页面进行，并展示“变更前 → 变更后”差异与不可回滚提示。
-- **两段提交与启动对账**：配置与 `state.db` 分属不同存储，执行先置 `applying` 落库 → 写锁内写配置 → 置 `applied` 落库。若执行中崩溃，启动时扫描 `applying` 记录按 `(type, target)` 对账：目标已达期望则补落 `applied`，未达期望则回退 `approved` 并记失败原因由管理员决定重试或拒绝（不自动重试）。同一 `(type, target)` 存在未终结申请时新提交返回 `conflict`；`Idempotency-Key` 保证提交阶段幂等。
+- **状态机与执行模型**：提交时立即复用编辑器校验但不落盘，通过后置 `pending`。状态流转：`pending → approved`、`approved → applying → applied/failed`、`pending → rejected`、`approved → rejected`（允许放弃持续失败的申请）、`pending → cancelled`、`pending/approved → expired`（缺省 24 小时）。批准与拒绝只在管理页面进行，并展示“变更前 → 变更后”差异与不可回滚提示。
+- **配置提交与启动对账**：先将申请置为 `applying`，再在写锁内写配置。程序按申请 ID 持久化执行结果，随后将申请置为 `applied` 或 `failed`。终态落库暂时失败时，后台重试同一执行结果。配置与 `state.db` 分属不同存储。崩溃时若已有该申请的结果记录，启动后补落终态。缺少结果记录时回到 `approved`，请管理员核对配置后决定是否重试。相同 `(type, target)` 已有未终结申请时返回 `conflict`。`Idempotency-Key` 保证提交阶段幂等。
 
 ### 6.5 审计接入
 
@@ -318,13 +309,9 @@ relaylink pair status|cancel
 relaylink auth whoami|logout|profiles|trust --reset
 relaylink doctor
 relaylink server health|overview|version
-relaylink clients ls|get
-relaylink clients set <clientId> --display-name <v> --tag <v>...
-relaylink channels ls|get|set
-relaylink mappings ls|rm
-relaylink security-groups ls|create|set|rm
-relaylink audit ls
-relaylink history show
+relaylink clients ls
+relaylink channels ls|set
+relaylink mappings ls
 relaylink changes submit|ls|get|cancel
 relaylink skill install --host <host> [--force]
 ```
@@ -460,7 +447,7 @@ flowchart TB
 | 证明重放 | `proof_replayed`，写审计，不计入限流额度 |
 | 审计存储不可用 | 写与申请 `audit_unavailable`（退出码 `7`），只读取数据并告警 |
 | 配置写锁被占用 | 请求排队，受 `--timeout` 约束；超时返回 `retryable: true` |
-| 服务端在 C 类 `applying` 中崩溃 | 启动时按 `(type, target)` 对账：已达期望补落 `applied`，否则回退 `approved` 并记失败原因（不自动重试） |
+| 服务端在 C 类 `applying` 中崩溃 | 按申请 ID 的持久化执行结果补落终态。缺少记录时回到 `approved`，由管理员核对配置。 |
 | 服务端重启 | 授权、令牌摘要与撤销从 `state.db` 恢复；进程内 `jti` 缓存与限流计数清空 |
 | 手工还原旧备份 | `state.db` 回退可能使已撤销授权复活；还原后必须在管理页面复核撤销 |
 | 自动化 TLS 证书轮换 | 所有 CLI 须执行 `auth trust --reset` 重新固定 SPKI；令牌本身不受影响 |

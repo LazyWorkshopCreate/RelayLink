@@ -97,7 +97,7 @@
           "scopes": {
             "type": "array",
             "items": { "type": "string" },
-            "description": "可选 scope：server.read, clients.read, clients.write, channels.read, channels.write, mappings.read, mappings.write, security.read, security.write, audit.read, history.read, changes.read, changes.write, credentials.delete。注意：audit.read、history.read 与 credentials.delete 当前为预留枚举（无对应自动化路由或已禁用的申请类型，写凭据始终仅在管理页面完成）；未列出的 scope 一律返回 400 invalid_input。"
+            "description": "可选 scope：server.read, clients.read, channels.read, channels.write, mappings.read, changes.read, changes.write。未列出的 scope 返回 HTTP 400 validation_failed。"
           },
           "devicePublicKey": { "type": "string", "description": "P-256 EC 公钥的 JWK（JSON 字符串）。" }
         }

@@ -42,6 +42,9 @@ public sealed record RegisterMessage(string ClientId, string Secret, string Agen
     public bool RelayControlReady { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool MappingEncryptionStatus { get; init; }
+    public bool PeerRoutingPolicyStatus { get; init; }
+    public bool PeerDirectLeaseAckReady { get; init; }
+    public bool DirectAuthV2 { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool UpdateCapability { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -171,14 +174,17 @@ public sealed record PeerDirectStartMessage(
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public Guid? RequestId { get; init; }
+    public bool ConfirmFirstLease { get; init; }
+    public bool DirectAuthV2 { get; init; }
 }
 public sealed record PeerDirectCandidatesMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, IReadOnlyList<PeerDirectCandidate> Candidates);
 public sealed record PeerDirectReadyMessage(PeerRelayBinding Binding, int AttemptSeq, string HandshakeId, string DirectPath);
-public sealed record PeerDirectLeaseGrantMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, Guid LeaseId, int LeaseDurationMs, string ServerNonce, bool IsRenewal = false);
+public sealed record PeerDirectLeaseGrantMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, Guid LeaseId, int LeaseDurationMs, string ServerNonce, bool IsRenewal = false, long RenewalSeq = 0);
+public sealed record PeerDirectLeaseAckMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, Guid LeaseId);
 public sealed record PeerDirectPrepareMessage(PeerRelayBinding Binding, int AttemptSeq, string HandshakeId, Guid PreparationId);
 public sealed record PeerDirectTargetReadyMessage(PeerRelayBinding Binding, int AttemptSeq, string HandshakeId, Guid? PreparationId = null);
 public sealed record PeerDirectCancelMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, string ReasonCode, bool AuthFailed = false);
 public sealed record PeerDirectCancelAckMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, bool TargetDialed = false);
-public sealed record PeerDirectLeaseRenewMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, Guid LeaseId, long BytesToTarget, long BytesToCaller, long ReportSeq);
+public sealed record PeerDirectLeaseRenewMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, Guid LeaseId, long BytesToTarget, long BytesToCaller, long ReportSeq, long RenewalSeq = 0);
 public sealed record PeerDirectRevokeMessage(Guid ConnectionId, Guid AttemptId, string ReasonCode);
 public sealed record PeerDirectClosedMessage(Guid ConnectionId, Guid AttemptId, int AttemptSeq, string ReasonCode, long BytesToTarget, long BytesToCaller, long ReportSeq);

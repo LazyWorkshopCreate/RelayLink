@@ -28,10 +28,13 @@
     { "code": "automation_disabled", "http": 404, "retryable": false, "summary": "自动化入口未启用。" }
   ],
   "dataPlaneCodes": [
-    { "code": "ENTRY_NOT_FOUND", "summary": "本机 Agent 未发现匹配的可用入口。" },
-    { "code": "ENTRY_UNAVAILABLE", "summary": "入口存在但当前未激活、不可达或连接被拒绝。" },
-    { "code": "TIMEOUT", "summary": "入口连接或操作在限定时间内超时。" },
-    { "code": "PROTOCOL_ERROR", "summary": "本机 Agent 状态响应格式或协议字段不符合预期。" }
+    { "code": "entry_unavailable", "summary": "本机入口当前不可达。" },
+    { "code": "entry_not_found", "summary": "未发现匹配的可用入口。" },
+    { "code": "tunnel_rejected", "summary": "中继拒绝连接。" },
+    { "code": "target_connect_failed", "summary": "无法连接目标服务。" },
+    { "code": "timeout", "summary": "入口连接或操作超时。" },
+    { "code": "configuration_drift", "summary": "Agent 状态不符合预期或入口存在歧义。" },
+    { "code": "invalid_usage", "summary": "SDK 参数或用法无效。" }
   ],
   "exitCodes": [
     { "code": 0, "meaning": "成功" },

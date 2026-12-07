@@ -185,8 +185,12 @@ def discover_mapping(
     except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RelayLinkError(CONFIGURATION_DRIFT, "Agent 返回了无法解析的内容。") from exc
 
+    match = None
+    matched_profile = None
+    ambiguous = False
     for server in payload.get("servers", []):
-        if profile_id is not None and server.get("profileId") != profile_id:
+        server_profile = server.get("profileId")
+        if server.get("enabled") is False or (profile_id and server_profile != profile_id):
             continue
         for mapping in server.get("mappings", []):
             if mapping.get("enabled") is False:
@@ -202,9 +206,19 @@ def discover_mapping(
             if not parsed:
                 continue
             host, port = parsed
-            transport = mapping.get("transportProtocol") or "tcp"
-            if transport not in ("tcp", "udp"):
+            transport = mapping.get("transportProtocol")
+            if transport is None or transport == "":
                 transport = "tcp"
-            return EntryDescriptor(host, port, transport)
+            if transport not in ("tcp", "udp"):
+                raise RelayLinkError(CONFIGURATION_DRIFT, "Agent 映射的 transportProtocol 必须为 tcp 或 udp。")
+            if match is None:
+                match = EntryDescriptor(host, port, transport)
+                matched_profile = server_profile
+            elif server_profile != matched_profile:
+                ambiguous = True
 
+    if ambiguous:
+        raise RelayLinkError(CONFIGURATION_DRIFT, "多个已启用的服务端连接项匹配该入口；请明确指定 profileId。")
+    if match is not None:
+        return match
     raise RelayLinkError(ENTRY_NOT_FOUND, "本机 Agent 没有匹配的授权互访入口。")

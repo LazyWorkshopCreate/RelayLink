@@ -6,9 +6,9 @@ public static class FrameConstraints
 {
     internal static void ValidateVersion(FrameType type, byte version)
     {
-        if (version != 5 && type is >= FrameType.UpdateStatusPush and <= FrameType.UpdateCheckResponse or
-            >= FrameType.UpdateDownloadRequest and <= FrameType.UpdateDownloadCancel)
-            throw new ProtocolException("Update frames require protocol v5.");
+        if (version < 5 && type is >= FrameType.HttpStatus and <= FrameType.UpdateCheckResponse or
+            >= FrameType.UpdateDownloadRequest and <= FrameType.PeerDirectLeaseAck)
+            throw new ProtocolException($"{type} requires protocol v5.");
     }
 
     public static void ValidateForWrite(Frame frame)

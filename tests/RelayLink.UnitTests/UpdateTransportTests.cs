@@ -15,6 +15,61 @@ namespace RelayLink.UnitTests;
 
 public sealed class UpdateTransportTests
 {
+    [Theory]
+    [InlineData(HttpStatusCode.BadGateway, "error")]
+    [InlineData(HttpStatusCode.TooManyRequests, "rate_limited")]
+    public async Task Match_server_pushes_ready_agent_alignment_even_when_latest_release_check_fails(HttpStatusCode latestFailure, string serverState)
+    {
+        using var directory = new TestDirectory(secureAncestry: true);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var token = deadline.Token;
+        const string current = "1.0.0";
+        byte[] body = [1, 3, 5];
+        var settings = new UpdateConfiguration { AgentTargetPolicy = "matchServer" }.Resolve(directory.Path);
+        using var github = new GitHubReleaseClient(settings, new UpdateHttpStub((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/releases/latest")) return Task.FromResult(UpdateReleaseTests.Json(UpdateReleaseTests.Release("1.1.0", body)));
+            if (path.EndsWith("/tags/v" + current)) return Task.FromResult(UpdateReleaseTests.Json(UpdateReleaseTests.Release(current, body)));
+            if (path.Contains("/v1.1.0/")) return Task.FromResult(new HttpResponseMessage(latestFailure));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(UpdateReleaseTests.Manifest(current, body))
+            });
+        }));
+        var sessions = new SessionRegistry();
+        var config = new ServerConfiguration(1, new("127.0.0.1", 7443, false, "", "", 10, 15, 45),
+            new("127.0.0.1", 18080, 5, new("admin", "fixture", 60)), directory.Path, new(100, 30, 12, 25, 5, 30, 60), null);
+        var runtime = new ServerRuntime(new LoadedConfiguration(config, new Dictionary<string, ClientConfiguration>()), sessions);
+        var audit = new AuditService(runtime, NullLogger<AuditService>.Instance);
+        using var updates = new UpdateCheckService(settings, sessions, github, new UpdateCacheStore(settings, github), new UpdateDownloadRegistry(settings),
+            audit, NullLogger<UpdateCheckService>.Instance) { currentVersionProvider = () => current };
+        Assert.True(sessions.TryRegister(new(1, "agent", "Agent", true, "fixture", 2, 2, []), out var session));
+        var wire = new System.IO.Pipelines.Pipe();
+        session.AttachControlWriter(new FrameWriter(wire.Writer.AsStream()));
+        session.AgentPlatform = new("linux-x64", "self-contained", "standalone", true);
+        session.UpdateCapability = true;
+        session.MarkReady();
+        try
+        {
+            await updates.StartAsync(token);
+            var reader = new FrameReader(wire.Reader.AsStream());
+            var frame = await reader.ReadAsync(8192, token);
+            Assert.Equal(FrameType.UpdateStatusPush, frame?.Type);
+            var pushed = JsonProtocolSerializer.Deserialize<UpdateStatusMessage>(frame!.Payload.Span);
+            Assert.Equal(serverState, updates.Status().CheckState);
+            Assert.Equal("ready", pushed.AgentCheckState);
+            Assert.Equal(current, pushed.RecommendedVersion);
+            Assert.NotNull(pushed.AssetName);
+            Assert.Equal(pushed, updates.AgentStatus(session));
+        }
+        finally
+        {
+            await updates.StopAsync(CancellationToken.None);
+            await wire.Reader.CompleteAsync();
+        }
+    }
+
     [Fact]
     public async Task ExpirationAndDisconnectReleaseTheOnlyDownloadSlot()
     {
@@ -317,7 +372,8 @@ public sealed class UpdateTransportTests
         {
             Assert.Same(lease, registry.TryClaim(bind));
             registry.Cancel(session, request.RequestId);
-            Assert.False(lease.Cancelled);
+            Assert.True(lease.Cancelled);
+            Assert.True(lease.TransferCancellation.IsCancellationRequested);
             Assert.Equal(0, releases);
             Assert.Equal(1, lease.File.Stream.ReadByte());
         }

@@ -114,19 +114,30 @@ public sealed class Session(Guid sessionId, string clientId, DateTimeOffset conn
         }
     }
 
-    internal sealed class UpdatePreparation(Guid requestId, CancellationToken lifetime)
+    internal sealed class UpdatePreparation
     {
+        internal UpdatePreparation(Guid requestId, CancellationToken lifetime)
+        {
+            RequestId = requestId;
+            Cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            Token = Cancellation.Token;
+        }
         private int cancelled;
-        internal Guid RequestId { get; } = requestId;
+        internal Guid RequestId { get; }
         internal bool IsCancelled => Volatile.Read(ref cancelled) != 0;
         internal void MarkCancelled() => Volatile.Write(ref cancelled, 1);
-        internal CancellationTokenSource Cancellation { get; } = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        internal CancellationTokenSource Cancellation { get; }
+        internal CancellationToken Token { get; }
         internal Task Cancelling { get; set; } = Task.CompletedTask;
     }
     internal bool TryBeginUpdateCheck() => Interlocked.CompareExchange(ref checkingUpdate, 1, 0) == 0;
     internal void EndUpdateCheck() => Volatile.Write(ref checkingUpdate, 0);
     public byte ProtocolVersion { get; set; } = ProtocolConstants.Version;
     public bool RelayControlReady { get; internal set; }
+    public bool PeerDirectLeaseAckReady { get; internal set; }
+    public bool DirectAuthV2 { get; internal set; }
+    public System.Net.IPAddress? ControlRemoteIp { get; internal set; }
+    public bool PeerRoutingPolicySupported { get; internal set; }
     public bool PeerDirectQuicReady { get; internal set; }
     public bool PeerDirectPlainTcpReady { get; internal set; }
     public bool MappingEncryptionStatus { get; internal set; }
@@ -245,8 +256,11 @@ public sealed class Session(Guid sessionId, string clientId, DateTimeOffset conn
     public ValueTask SendAsync(Frame frame, CancellationToken cancellationToken) => SendAsync(frame, cancellationToken, false);
     internal ValueTask SendPeerControlAsync(Frame frame, CancellationToken cancellationToken) => SendAsync(frame, cancellationToken, true);
 
-    internal ValueTask SendUpdatePreparationAsync(Frame frame, CancellationToken cancellationToken) =>
+    internal ValueTask SendPeerControlDrainedAsync(Frame frame, CancellationToken cancellationToken) =>
         SendAsync(frame, cancellationToken, peerControl: true, drainOnCancellation: true);
+
+    internal ValueTask SendUpdatePreparationAsync(Frame frame, CancellationToken cancellationToken) =>
+        SendPeerControlDrainedAsync(frame, cancellationToken);
 
     private async ValueTask SendAsync(Frame frame, CancellationToken cancellationToken, bool peerControl, bool drainOnCancellation = false)
     {

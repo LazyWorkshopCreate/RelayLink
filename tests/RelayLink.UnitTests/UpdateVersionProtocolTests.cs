@@ -307,7 +307,7 @@ public sealed class UpdateVersionProtocolTests
             function Read-Host { throw 'Upgrade entered interactive initialization' }
             try { & $env:RELAYLINK_COMPOSE_CHECK -Upgrade; throw 'Did not reject a disappearing configuration' }
             catch {
-                if ($_.Exception.Message -notlike "*现有配置文件不存在*$root*" -or
+                if ($_.Exception.Message -notlike "*Cannot upgrade without server.json*$root*" -or
                     (Test-Path -LiteralPath (Join-Path $root 'config/server.json')) -or $global:aclEdits -ne 0 -or $global:mkdirCalls -ne 0) { throw }
             }
             """;

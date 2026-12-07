@@ -334,7 +334,22 @@ internal static class SecretFilePermissions
     [SupportedOSPlatform("windows")]
     private static void RestrictWindows(string path)
     {
-        new FileInfo(path).SetAccessControl(PrivateWindowsFileSecurity());
+        var file = new FileInfo(path);
+        if (!HasProtectedWindowsAccess(file.GetAccessControl(AccessControlSections.Access)))
+            file.SetAccessControl(PrivateWindowsFileSecurity());
+    }
+
+    [SupportedOSPlatform("windows")]
+    internal static bool HasProtectedWindowsAccess(FileSystemSecurity security)
+    {
+        if (!security.AreAccessRulesProtected) return false;
+        var trusted = PrivateWindowsAccounts();
+        var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier)).OfType<FileSystemAccessRule>().ToArray();
+        return rules.All(rule => rule.AccessControlType == AccessControlType.Allow &&
+                   rule.IdentityReference is SecurityIdentifier sid && trusted.Contains(sid)) &&
+               trusted.All(sid => rules.Where(rule => rule.IdentityReference.Equals(sid))
+                   .Aggregate((FileSystemRights)0, (rights, rule) => rights | rule.FileSystemRights)
+                   .HasFlag(FileSystemRights.Modify));
     }
 
     [SupportedOSPlatform("windows")]

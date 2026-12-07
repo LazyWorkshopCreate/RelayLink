@@ -26,6 +26,7 @@ public sealed record AuditEvent(string EventType, string Outcome)
     public string? AssetName { get; init; }
     public string? TransportPath { get; init; }
     public bool? Encrypted { get; init; }
+    public bool? BytesReportedAuthoritative { get; init; }
 }
 
 public sealed record AuditEventRow(Guid EventId, DateTimeOffset OccurredAtUtc, string EventType, string Outcome,
@@ -39,6 +40,7 @@ public sealed record AuditEventRow(Guid EventId, DateTimeOffset OccurredAtUtc, s
     public string? AssetName { get; init; }
     public string? TransportPath { get; init; }
     public bool? Encrypted { get; init; }
+    public bool? BytesReportedAuthoritative { get; init; }
 }
 
 public sealed record AuditPage(long Total, IReadOnlyList<AuditEventRow> Events);
@@ -47,8 +49,8 @@ public sealed class AuditUnavailableException(string message, Exception? inner =
 
 public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> logger) : IHostedService
 {
-    private readonly SemaphoreSlim writer = new(1, 1);
-    private readonly SemaphoreSlim capacity = new(1024, 1024);
+    private readonly SemaphoreSlim writer = runtime.AuditWriteLock;
+    private readonly SemaphoreSlim capacity = runtime.AuditAdmission;
     private readonly SemaphoreSlim rejectionCapacity = new(256, 256);
     private readonly ConcurrentDictionary<string, long> recentRejections = new(StringComparer.Ordinal);
     private long lastOverflowWarningTick;
@@ -89,6 +91,7 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
             await AddColumnIfMissingAsync(connection, "asset_name", cancellationToken);
             await AddColumnIfMissingAsync(connection, "transport_path", cancellationToken);
             await AddColumnIfMissingAsync(connection, "encrypted", cancellationToken, "INTEGER");
+            await AddColumnIfMissingAsync(connection, "bytes_reported_authoritative", cancellationToken, "INTEGER");
             await DirectLeaseStore.EnsureSchemaAsync(connection, cancellationToken);
             // A previous process can die after the opening event was committed. Close only
             // unmatched openings, once, and retain their original correlation ID.
@@ -172,49 +175,15 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
             try
             {
                 await using var connection = await OpenAsync(cancellationToken);
-                await using var command = connection.CreateCommand();
-                command.CommandText = """
-                    INSERT INTO audit_event (event_id, occurred_at_utc, event_type, outcome, reason_code,
-                        connection_id, session_id, client_id, channel_id, mapping_id, caller_client_id,
-                        target_client_id, actor, remote_ip, duration_ms, bytes_to_target, bytes_to_caller,
-                        server_instance_id, automation_grant_id, device_key_thumbprint, target_version, asset_name,
-                        transport_path, encrypted)
-                    VALUES ($id, $at, $type, $outcome, $reason, $connection, $session, $client,
-                        $channel, $mapping, $caller, $target, $actor, $remote, $duration,
-                        $toTarget, $toCaller, $instance, $grant, $thumb, $version, $asset,
-                        $transportPath, $encrypted)
-                    ON CONFLICT(event_id) DO NOTHING
-                    """;
-                command.Parameters.AddWithValue("$id", Guid.NewGuid().ToString());
-                command.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                command.Parameters.AddWithValue("$type", value.EventType);
-                command.Parameters.AddWithValue("$outcome", value.Outcome);
-                command.Parameters.AddWithValue("$reason", Db(value.ReasonCode));
-                command.Parameters.AddWithValue("$connection", Db(value.ConnectionId?.ToString()));
-                command.Parameters.AddWithValue("$session", Db(value.SessionId?.ToString()));
-                command.Parameters.AddWithValue("$client", Db(value.ClientId));
-                command.Parameters.AddWithValue("$channel", Db(value.ChannelId));
-                command.Parameters.AddWithValue("$mapping", Db(value.MappingId));
-                command.Parameters.AddWithValue("$caller", Db(value.CallerClientId));
-                command.Parameters.AddWithValue("$target", Db(value.TargetClientId));
-                command.Parameters.AddWithValue("$actor", Db(value.Actor));
-                command.Parameters.AddWithValue("$remote", Db(value.RemoteIp));
-                command.Parameters.AddWithValue("$duration", Db(value.DurationMs));
-                command.Parameters.AddWithValue("$toTarget", value.BytesToTarget);
-                command.Parameters.AddWithValue("$toCaller", value.BytesToCaller);
-                command.Parameters.AddWithValue("$instance", runtime.InstanceId.ToString());
-                command.Parameters.AddWithValue("$grant", Db(value.AutomationGrantId?.ToString()));
-                command.Parameters.AddWithValue("$thumb", Db(value.DeviceKeyThumbprint));
-                command.Parameters.AddWithValue("$version", Db(value.TargetVersion));
-                command.Parameters.AddWithValue("$asset", Db(value.AssetName));
-                command.Parameters.AddWithValue("$transportPath", Db(value.TransportPath));
-                command.Parameters.AddWithValue("$encrypted", Db(value.Encrypted.HasValue ? (value.Encrypted.Value ? 1L : 0L) : null));
-                await command.ExecuteNonQueryAsync(cancellationToken);
+                await InsertAsync(connection, null, value, runtime.InstanceId, cancellationToken);
                 var today = DateOnly.FromDateTime(DateTime.UtcNow);
                 if (today != lastTrimDate)
                 {
                     await using var trim = connection.CreateCommand();
-                    trim.CommandText = "DELETE FROM audit_event WHERE occurred_at_utc < $cutoff";
+                    trim.CommandText = """
+                        DELETE FROM audit_event WHERE occurred_at_utc < $cutoff;
+                        DELETE FROM direct_lease_occupancy WHERE state = 'closed' AND expires_at_utc < $cutoff;
+                        """;
                     trim.Parameters.AddWithValue("$cutoff", DateTimeOffset.UtcNow.AddDays(-runtime.Configuration.Server.Audit!.RetentionDays).ToUnixTimeMilliseconds());
                     await trim.ExecuteNonQueryAsync(cancellationToken);
                     lastTrimDate = today;
@@ -235,6 +204,51 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
             throw new AuditUnavailableException("Audit storage is unavailable.", exception);
         }
         finally { quota.Release(); }
+    }
+
+    internal static async Task InsertAsync(SqliteConnection connection, SqliteTransaction? transaction,
+        AuditEvent value, Guid instanceId, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            INSERT INTO audit_event (event_id, occurred_at_utc, event_type, outcome, reason_code,
+                connection_id, session_id, client_id, channel_id, mapping_id, caller_client_id,
+                target_client_id, actor, remote_ip, duration_ms, bytes_to_target, bytes_to_caller,
+                server_instance_id, automation_grant_id, device_key_thumbprint, target_version, asset_name,
+                transport_path, encrypted, bytes_reported_authoritative)
+            VALUES ($id, $at, $type, $outcome, $reason, $connection, $session, $client,
+                $channel, $mapping, $caller, $target, $actor, $remote, $duration,
+                $toTarget, $toCaller, $instance, $grant, $thumb, $version, $asset,
+                $transportPath, $encrypted, $authoritative)
+            ON CONFLICT(event_id) DO NOTHING
+            """;
+        command.Parameters.AddWithValue("$id", Guid.NewGuid().ToString());
+        command.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        command.Parameters.AddWithValue("$type", value.EventType);
+        command.Parameters.AddWithValue("$outcome", value.Outcome);
+        command.Parameters.AddWithValue("$reason", Db(value.ReasonCode));
+        command.Parameters.AddWithValue("$connection", Db(value.ConnectionId?.ToString()));
+        command.Parameters.AddWithValue("$session", Db(value.SessionId?.ToString()));
+        command.Parameters.AddWithValue("$client", Db(value.ClientId));
+        command.Parameters.AddWithValue("$channel", Db(value.ChannelId));
+        command.Parameters.AddWithValue("$mapping", Db(value.MappingId));
+        command.Parameters.AddWithValue("$caller", Db(value.CallerClientId));
+        command.Parameters.AddWithValue("$target", Db(value.TargetClientId));
+        command.Parameters.AddWithValue("$actor", Db(value.Actor));
+        command.Parameters.AddWithValue("$remote", Db(value.RemoteIp));
+        command.Parameters.AddWithValue("$duration", Db(value.DurationMs));
+        command.Parameters.AddWithValue("$toTarget", value.BytesToTarget);
+        command.Parameters.AddWithValue("$toCaller", value.BytesToCaller);
+        command.Parameters.AddWithValue("$instance", instanceId.ToString());
+        command.Parameters.AddWithValue("$grant", Db(value.AutomationGrantId?.ToString()));
+        command.Parameters.AddWithValue("$thumb", Db(value.DeviceKeyThumbprint));
+        command.Parameters.AddWithValue("$version", Db(value.TargetVersion));
+        command.Parameters.AddWithValue("$asset", Db(value.AssetName));
+        command.Parameters.AddWithValue("$transportPath", Db(value.TransportPath));
+        command.Parameters.AddWithValue("$encrypted", Db(value.Encrypted.HasValue ? (value.Encrypted.Value ? 1L : 0L) : null));
+        command.Parameters.AddWithValue("$authoritative", Db(value.BytesReportedAuthoritative is { } authoritative ? (authoritative ? 1L : 0L) : null));
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static bool IsHighFrequencyRejection(AuditEvent value) =>
@@ -291,7 +305,7 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                    session_id, client_id, channel_id, mapping_id, caller_client_id, target_client_id,
                    actor, remote_ip, duration_ms, bytes_to_target, bytes_to_caller, server_instance_id,
                    automation_grant_id, device_key_thumbprint, target_version, asset_name,
-                   transport_path, encrypted
+                   transport_path, encrypted, bytes_reported_authoritative
             FROM audit_event WHERE {predicate}
             ORDER BY occurred_at_utc DESC, event_id DESC LIMIT $limit OFFSET $offset
             """;
@@ -312,7 +326,8 @@ public sealed class AuditService(ServerRuntime runtime, ILogger<AuditService> lo
                 TargetVersion = OptionalString(reader, 20),
                 AssetName = OptionalString(reader, 21),
                 TransportPath = OptionalString(reader, 22),
-                Encrypted = reader.IsDBNull(23) ? null : reader.GetInt64(23) != 0
+                Encrypted = reader.IsDBNull(23) ? null : reader.GetInt64(23) != 0,
+                BytesReportedAuthoritative = reader.IsDBNull(24) ? null : reader.GetInt64(24) != 0
             });
         return new AuditPage(total, items);
     }

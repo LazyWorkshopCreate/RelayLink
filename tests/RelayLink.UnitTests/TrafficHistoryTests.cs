@@ -60,13 +60,17 @@ public sealed class TrafficHistoryTests
             await service.RecordAsync(CancellationToken.None);
             await service.RecordAsync(CancellationToken.None);
             counter.AddPeerCiphertextToTarget(7);
+            counter.AddPeerDirectToTarget(50);
+            counter.AddPeerDirectToCaller(60);
             runtime.ReplaceConfiguration(configuration with { Clients = new Dictionary<string, ClientConfiguration>() });
             await service.RecordAsync(CancellationToken.None);
 
             var samples = await service.ReadAsync("agent", "channel", 24, CancellationToken.None);
             var sample = Assert.Single(samples);
-            Assert.Equal(137, sample.BytesToTarget);
-            Assert.Equal(240, sample.BytesToCaller);
+            Assert.Equal(187, sample.BytesToTarget);
+            Assert.Equal(50, sample.PeerDirectBytesToTarget);
+            Assert.Equal(60, sample.PeerDirectBytesToCaller);
+            Assert.Equal(300, sample.BytesToCaller);
             Assert.Equal(37, sample.PeerCiphertextToTarget);
             Assert.Equal(40, sample.PeerCiphertextToCaller);
             Assert.Equal(1, sample.AcceptedTotal);
@@ -78,7 +82,7 @@ public sealed class TrafficHistoryTests
             await database.OpenAsync();
             await using var insert = database.CreateCommand();
             insert.CommandText = """
-                INSERT INTO traffic_minute VALUES ($minute, 'agent', 'channel', 1, 1, 0, 0, 0, 0, 0)
+                INSERT INTO traffic_minute (minute_utc, client_id, channel_id, direct_to_target, direct_to_caller, peer_to_target, peer_to_caller, accepted, opened, failed) VALUES ($minute, 'agent', 'channel', 1, 1, 0, 0, 0, 0, 0)
                 """;
             insert.Parameters.AddWithValue("$minute", DateTimeOffset.UtcNow.AddDays(-91).ToUnixTimeSeconds() / 60 * 60);
             await insert.ExecuteNonQueryAsync();
@@ -151,7 +155,7 @@ public sealed class TrafficHistoryTests
             foreach (var offsetMinutes in new[] { 0L, 15L })
             {
                 await using var insert = database.CreateCommand();
-                insert.CommandText = "INSERT INTO traffic_minute VALUES ($minute, 'agent', 'channel', 50, 75, 0, 0, 1, 1, 0)";
+                insert.CommandText = "INSERT INTO traffic_minute (minute_utc, client_id, channel_id, direct_to_target, direct_to_caller, peer_to_target, peer_to_caller, accepted, opened, failed) VALUES ($minute, 'agent', 'channel', 50, 75, 0, 0, 1, 1, 0)";
                 insert.Parameters.AddWithValue("$minute", startBucket + offsetMinutes * 60L);
                 await insert.ExecuteNonQueryAsync();
             }

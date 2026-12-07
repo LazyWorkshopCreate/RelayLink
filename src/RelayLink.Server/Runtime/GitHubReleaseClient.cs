@@ -12,7 +12,7 @@ namespace RelayLink.Server.Runtime;
 internal sealed record ReleaseAsset(string Name, long Size, Uri Uri, string Sha256);
 internal sealed record UpdateRelease(string Version, string Url, DateTimeOffset? PublishedAtUtc,
     IReadOnlyDictionary<string, ReleaseAsset> Assets, string ChecksumManifest);
-internal sealed record ReleaseSelection(UpdateRelease? Latest, UpdateRelease? AgentTarget, string AgentCheckState);
+internal sealed record ReleaseSelection(UpdateRelease? Latest, UpdateRelease? AgentTarget, string AgentCheckState, string? LatestError = null);
 
 internal sealed class UpdateFailure(string code) : Exception(code)
 {
@@ -47,6 +47,70 @@ public sealed partial class GitHubReleaseClient : IDisposable
     internal async Task<ReleaseSelection> CheckAsync(string current, CancellationToken cancellationToken)
     {
         var version = RelayLinkSemVer.Parse(current);
+        var matchServer = settings.AgentTargetPolicy == "matchServer" &&
+            current != RelayLinkVersion.DevelopmentVersion && version is not null;
+        IReadOnlyList<Release> releases = [];
+        Exception? latestFailure = null;
+        try { releases = await ReadReleaseListAsync(version, cancellationToken); }
+        catch (Exception exception) when (matchServer && CanIsolate(exception, cancellationToken))
+        {
+            latestFailure = exception;
+        }
+
+        var latestRelease = releases.Where(release => !release.Draft)
+            .Select(release => (Release: release, Version: RelayLinkSemVer.Parse(release.Tag_Name)))
+            .Where(item => item.Version is not null && item.Version.Version != RelayLinkVersion.DevelopmentVersion)
+            .OrderByDescending(item => item.Version)
+            .Select(item => item.Release).FirstOrDefault();
+        if (!matchServer)
+        {
+            var latest = latestRelease is null ? null : await MaterializeAsync(latestRelease, cancellationToken);
+            if (settings.AgentTargetPolicy == "latest") return new(latest, latest, "ready");
+            return new(latest, null, current == RelayLinkVersion.DevelopmentVersion ? "server_dev_build_unmatched" : "server_release_missing");
+        }
+
+        UpdateRelease? aligned = null;
+        var agentState = "server_release_missing";
+        var target = releases.FirstOrDefault(release => !release.Draft && RelayLinkSemVer.Parse(release.Tag_Name)?.Version == current);
+        try
+        {
+            target ??= await GetMetadataAsync<Release>("releases/tags/v" + Uri.EscapeDataString(current), "server_release_missing", cancellationToken);
+            if (!target.Draft && RelayLinkSemVer.Parse(target.Tag_Name)?.Version == current)
+            {
+                aligned = await MaterializeAsync(target, cancellationToken);
+                agentState = "ready";
+            }
+        }
+        catch (Exception exception) when (CanIsolate(exception, cancellationToken))
+        {
+            agentState = UpdateCheckService.ErrorCodeFor(exception);
+            if (ReferenceEquals(latestRelease, target) && target is not null) latestFailure = exception;
+        }
+
+        if (aligned is not null && RelayLinkSemVer.Parse(latestRelease?.Tag_Name)?.Version == current)
+            return new(aligned, aligned, "ready");
+
+        UpdateRelease? latestResult = null;
+        if (latestFailure is null && latestRelease is not null)
+        {
+            try { latestResult = await MaterializeAsync(latestRelease, cancellationToken); }
+            catch (Exception exception) when (CanIsolate(exception, cancellationToken))
+            {
+                latestFailure = exception;
+            }
+        }
+        var latestError = latestFailure is null ? null : UpdateCheckService.ErrorCodeFor(latestFailure);
+        if (aligned is null && latestResult is null && latestFailure is not null &&
+            (latestError == agentState || latestError == "repository_not_found_or_private" && agentState == "server_release_missing"))
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(latestFailure);
+        return new(latestResult, aligned, agentState, latestError);
+    }
+
+    private static bool CanIsolate(Exception exception, CancellationToken cancellationToken) =>
+        !cancellationToken.IsCancellationRequested && UpdateCheckService.IsUpdateException(exception);
+
+    private async Task<IReadOnlyList<Release>> ReadReleaseListAsync(RelayLinkSemVer? version, CancellationToken cancellationToken)
+    {
         var stable = settings.Channel == "stable" || settings.Channel == "auto" && version is { IsPrerelease: false };
         var releases = new List<Release>();
         if (stable)
@@ -71,27 +135,7 @@ public sealed partial class GitHubReleaseClient : IDisposable
             }
         }
 
-        var latestRelease = releases.Where(release => !release.Draft)
-            .Select(release => (Release: release, Version: RelayLinkSemVer.Parse(release.Tag_Name)))
-            .Where(item => item.Version is not null && item.Version.Version != RelayLinkVersion.DevelopmentVersion)
-            .OrderByDescending(item => item.Version)
-            .Select(item => item.Release).FirstOrDefault();
-
-        var latestResult = latestRelease is null ? null : await MaterializeAsync(latestRelease, cancellationToken);
-        if (settings.AgentTargetPolicy == "latest") return new(latestResult, latestResult, "ready");
-        if (current == RelayLinkVersion.DevelopmentVersion) return new(latestResult, null, "server_dev_build_unmatched");
-        if (version is null) return new(latestResult, null, "server_release_missing");
-        if (latestResult?.Version == current) return new(latestResult, latestResult, "ready");
-
-        var target = releases.FirstOrDefault(release => !release.Draft && RelayLinkSemVer.Parse(release.Tag_Name)?.Version == current);
-        if (target is null)
-        {
-            try { target = await GetMetadataAsync<Release>("releases/tags/v" + Uri.EscapeDataString(current), "server_release_missing", cancellationToken); }
-            catch (UpdateFailure exception) when (exception.Code == "server_release_missing") { return new(latestResult, null, exception.Code); }
-        }
-        if (target.Draft || RelayLinkSemVer.Parse(target.Tag_Name)?.Version != current)
-            return new(latestResult, null, "server_release_missing");
-        return new(latestResult, await MaterializeAsync(target, cancellationToken), "ready");
+        return releases;
     }
 
     private async Task<T> GetMetadataAsync<T>(string path, string notFoundCode, CancellationToken cancellationToken) where T : class
@@ -134,12 +178,14 @@ public sealed partial class GitHubReleaseClient : IDisposable
         var bytes = await ReadBoundedAsync(response, ManifestLimit, deadline.Token);
         if (bytes.LongLength != manifest.Size) throw new UpdateFailure("invalid_manifest");
         var checksums = ParseManifest(Encoding.UTF8.GetString(bytes), names);
+        if (names.Any(name => !allowed.TryGetValue(name, out var asset) || asset.Size <= 0))
+            throw new UpdateFailure("invalid_release");
         foreach (var name in names)
         {
             if (allowed.TryGetValue(name, out var asset) && asset.Size > 0 && asset.Size <= (long)settings.MaxAssetSizeMiB * ManifestLimit)
                 assets.Add(name, new ReleaseAsset(name, asset.Size, new Uri(asset.Browser_Download_Url), checksums[name]));
         }
-        var canonical = string.Concat(names.Select(name => $"{checksums[name]}  {name}\n"));
+        var canonical = string.Concat(names.Where(checksums.ContainsKey).Select(name => $"{checksums[name]}  {name}\n"));
         return new UpdateRelease(version, $"https://github.com/{settings.Repository}/releases/tag/{release.Tag_Name}", release.Published_At, assets, canonical);
     }
 
@@ -147,14 +193,16 @@ public sealed partial class GitHubReleaseClient : IDisposable
     {
         using var lines = new StringReader(text);
         var checksums = new Dictionary<string, string>(StringComparer.Ordinal);
+        var filenames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         while (lines.ReadLine() is { } line)
         {
+            if (string.IsNullOrWhiteSpace(line)) continue;
             var match = ChecksumPattern().Match(line);
-            if (!match.Success || !names.Contains(match.Groups[2].Value) ||
-                !checksums.TryAdd(match.Groups[2].Value, match.Groups[1].Value.ToLowerInvariant()))
+            if (!match.Success || !filenames.Add(match.Groups[2].Value))
                 throw new UpdateFailure("invalid_manifest");
+            checksums.Add(match.Groups[2].Value, match.Groups[1].Value.ToLowerInvariant());
         }
-        if (checksums.Count != names.Count) throw new UpdateFailure("invalid_manifest");
+        if (names.Any(name => !checksums.ContainsKey(name))) throw new UpdateFailure("invalid_manifest");
         return checksums;
     }
 
@@ -242,6 +290,6 @@ public sealed partial class GitHubReleaseClient : IDisposable
     private sealed record Release(string Tag_Name, bool Draft, bool Prerelease, DateTimeOffset? Published_At, Asset[] Assets);
     private sealed record Asset(string Name, long Size, string Browser_Download_Url);
 
-    [GeneratedRegex(@"\A([A-Fa-f0-9]{64}) [ *]([A-Za-z0-9.-]+)\z", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\A([A-Fa-f0-9]{64}) [ *]([A-Za-z0-9._-]+)\z", RegexOptions.CultureInvariant)]
     private static partial Regex ChecksumPattern();
 }

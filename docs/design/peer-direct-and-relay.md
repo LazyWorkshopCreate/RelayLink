@@ -20,7 +20,7 @@ flowchart LR
 首期能力已按 [ADR-0043](../adr/0043-peer-direct-with-relay-fallback.md) 在 `v0.1.0-rc.18` 落地实现：
 
 - **控制面协议与能力协商**：v5 控制面新增帧 `PeerDirectStart (42)` 至 `PeerDirectClosed (52)`；`Register` / `RegisterAccepted` 显式协商 `peerDirectQuicReady`、`peerDirectPlainTcpReady` 及策略快照 `peerDirectPolicy`。旧端或缺少对应能力的组合继续走原有中继。
-- **配置与选路模式**：通道默认 `peerRoutingPolicy = "relayOnly"`；仅 `authorizedClientsOnly=true` 且 `applicationProtocol="raw"` 的 TCP 与单播 UDP 通道支持开启 `"preferDirect"`。HTTP/HTTPS 与自动化回环通道强制 `"relayOnly"`。Server 通过 `peerDirect` 配置节控制 STUN 监听（可选）、探测窗口、租期与探测限流；Agent 通过本地 `peerDirect` 配置 `allowedCidrs`、`allowedPortRanges`、`allowedInterfaces` 与 `stunServers`。
+- **配置与选路模式**：通道默认 `peerRoutingPolicy = "relayOnly"`；仅 `authorizedClientsOnly=true` 且 `applicationProtocol="raw"` 的 TCP 与单播 UDP 通道支持开启 `"preferDirect"`。HTTP/HTTPS 与自动化回环通道强制 `"relayOnly"`。Server 通过 `peerDirect` 配置节控制 STUN 监听（可选）、探测窗口、租期与探测限流；Agent 通过本地 `peerDirect` 配置 `allowedCidrs`、`allowedPortRanges`、`allowedInterfaces` 与 `stunServers`。Agent 省略 CIDR 或端口列表时继承 Server 策略，配置列表时取精确交集；空 CIDR 列表拒绝私网，空端口列表拒绝全部探测端口。
 - **加密与明文双路径**：加密直连（`quic_encrypted`）使用复用到同一 UDP 套接字的 QUIC 1.3（禁用 0-RTT 业务数据）+ 目标证书 SHA-256 指纹固定 + HMAC-SHA256 访问证明；显式关闭加密（`endToEndEncryptionEnabled=false`）时使用 ICE-TCP 双向绑定挑战 + 通道访问证明（`tcp_plaintext`）。
 - **租约、防休眠与重启恢复**：Agent 采用包含系统挂起时间的单调时钟（Windows `TickCount64`、Linux `CLOCK_BOOTTIME`、macOS `CLOCK_MONOTONIC`）维护首租与续租；Server 通过 SQLite `direct_lease_occupancy` 在首租签发前持久化占用，重启后保守等待完整最大租期再结清恢复（`server_restart_lease_expired`）。
 - **管理面与可观测性**：AdminWeb 与 AgentWeb 展示 `优先直连`、`直连 QUIC`、`直连 TCP` 及审计 `transportPath`，审计按访问方单调 `reportSeq` 去重统计直连字节数。
@@ -36,7 +36,7 @@ flowchart LR
 
 ## 2. 控制帧与 7 步建连状态机
 
-v5 新增直连控制帧（`42..52`）全部经已认证的控制 TLS 会话传输：
+v5 直连控制帧全部经已认证的控制 TLS 会话传输。`rc.18` 使用 `42–52`，随后加入的 `PeerDirectLeaseAck (53)` 只由注册时声明该能力且收到首租确认要求的 Agent 发送。
 
 | 帧 ID | 名称 | 方向与职责 |
 |---|---|---|
@@ -47,17 +47,18 @@ v5 新增直连控制帧（`42..52`）全部经已认证的控制 TLS 会话传�
 | `46` | `PeerDirectPrepare` | Server→目标：双方确认首租后，携带随机 `preparationId` 允许目标拨号业务端点 |
 | `47` | `PeerDirectTargetReady` | 目标→Server→访问方：目标拨号或 UDP 套接字就绪后经 Server 控制面通知访问方开始交付业务数据 |
 | `48` / `49` | `PeerDirectCancel` / `PeerDirectCancelAck` | 双向确认同次直连尝试在放行前安全取消，并报告是否曾拨号目标 |
-| `50` | `PeerDirectLeaseRenew` | 访问方→Server：续租并携带单调 `reportSeq` 与分方向累计直连字节数 |
+| `50` | `PeerDirectLeaseRenew` | 双端→Server：带单调 `renewalSeq` 申请续租，访问方附带 `reportSeq` 与分方向累计字节数 |
 | `51` / `52` | `PeerDirectRevoke` / `PeerDirectClosed` | Server 主动撤权或端点上报直连关闭及最终字节统计 |
+| `53` | `PeerDirectLeaseAck` | 声明能力的 Agent→Server：确认收到对应 `leaseId` 首租 |
 
 ### 建连流程
 
 1. **授权**：访问方提交 `requestId` 与 `mappingId`。Server 从已认证会话确定调用方，核对映射、目标通道、加密模式、双方在线与配额后分配 `connectionId`（直连与回退共用该逻辑连接和配额）。仅当双方均支持目标通道直连模式时启动直连协商。
 2. **发现地址**：双方经控制 TLS 交换本次候选与短期 ICE 凭据。加密路径收集 UDP 候选，并可从拟用于 QUIC 的同一 UDP 套接字向 Server 托管的 RFC 8489 STUN 服务探测公网反射地址；明文路径独立收集 TCP 候选。控制连接源端口与异种协议端口均不得充当数据候选（[RFC 8489](https://www.rfc-editor.org/rfc/rfc8489.html)）。
-3. **检查可达性**：仅探测与当前模式匹配的候选，受次数与时间窗预算限制。同局域网可按策略使用私网候选，可达 IPv6 亦可参与。明文路径支持 ICE-TCP 主/被动候选配对，双方均无可达被动端时回退（不以跨平台 TCP 同时打开为前提；[RFC 8445](https://www.rfc-editor.org/rfc/rfc8445.html)、[RFC 6544 §3](https://www.rfc-editor.org/rfc/rfc6544.html#section-3)）。
-4. **验证对端**：加密路径在选定 UDP 地址对上握手 QUIC 1.3（校验目标证书 SHA-256 指纹并在流内校验访问密钥 HMAC 证明）；明文路径在选定 TCP 连接上完成短期绑定密钥挑战与通道访问证明。两者均绑定双方身份/角色、会话、映射、通道、协议、加密模式、`connectionId`、`attemptSeq` 与随机挑战（[ADR-0011](../adr/0011-client-level-e2e-identity.md)、[RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)）。
+3. **检查可达性**：仅探测与当前模式匹配的候选，受次数与时间窗预算限制。同局域网可按策略使用私网候选，可达、无作用域的原生 IPv6 与 IPv4 均可参与，缺省使用双栈套接字。配置 `allowedInterfaces` 后，被动 TCP 和 QUIC 绑定所选网卡的地址，主动明文 TCP 按候选地址族绑定允许的本机地址。明文路径支持 ICE-TCP 主/被动候选配对，双方均无可达被动端时回退（不以跨平台 TCP 同时打开为前提；[RFC 8445](https://www.rfc-editor.org/rfc/rfc8445.html)、[RFC 6544 §3](https://www.rfc-editor.org/rfc/rfc6544.html#section-3)）。
+4. **验证对端**：加密路径在选定 UDP 地址对上握手 QUIC 1.3（校验目标证书 SHA-256 指纹并在流内校验访问密钥 HMAC 证明）；明文路径在选定 TCP 连接上完成短期绑定密钥挑战与通道访问证明。两者均绑定双方身份/角色、会话、映射、通道、协议、加密模式、`connectionId`、`attemptSeq` 与随机挑战。双方声明 `DirectAuthV2` 时，证明与握手 ID 使用含 `MappingId` 的长度前缀转录。兼容端继续使用原版转录（[ADR-0011](../adr/0011-client-level-e2e-identity.md)、[RFC 9001](https://www.rfc-editor.org/rfc/rfc9001.html)）。
 5. **核对同一条已认证连接**：每次尝试仅允许一条传输连接完成认证。双方生成新随机挑战并将按角色排序的挑战与授权上下文算作同一 `handshakeId`，绑定到底层实际 QUIC/TCP 连接及双向流且终身不换绑。两端分别发送 `PeerDirectReady (44)`。同一角色更换 `handshakeId` 或双方不一致时立即关闭并终止，不回退。
-6. **首租确认后才允许拨号**：Server 串行复核授权与配置版本，在同一 SQLite 事务提交起始审计与 `direct_lease_occupancy` 占用后下发 `PeerDirectLeaseGrant (45)`。仅当双方均收到首租且授权有效时，Server 才发送 `PeerDirectPrepare (46)` 允许目标拨号 TCP 或准备 UDP 套接字（重复指令不重复拨号；单侧收到首租时目标零拨号；[ADR-0013](../adr/0013-sqlite-audit-gate.md)）。
+6. **首租确认后才允许拨号**：Server 串行复核授权与配置版本，在同一 SQLite 事务提交起始审计与 `direct_lease_occupancy` 占用后下发 `PeerDirectLeaseGrant (45)`。Server 等待所有声明首租回执能力的端点确认并复核授权。`rc.18` 端沿用控制流顺序。Server 随后发送 `PeerDirectPrepare (46)` 允许目标拨号 TCP 或准备 UDP 套接字（重复指令不重复拨号；单侧收到首租时目标零拨号；[ADR-0013](../adr/0013-sqlite-audit-gate.md)）。
 7. **确认业务目标就绪**：目标准备完成后发送 `PeerDirectTargetReady (47)` 回显一次性 `preparationId`，经 Server 核对并转发至访问方。访问方仅在与本地状态及未过期首租一致时才交付业务字节或移交 UDP 队列。数据通道首字节不推进握手状态；目标拨号失败或撤权时关闭连接。
 
 业务 TCP 连接独占一条 Agent 间可靠流（QUIC 禁用 0-RTT 业务数据；明文使用已认证 TCP 连接），保留有界背压与单向半关闭。业务空闲按有效数据活动计时，传输层保活不计入业务空闲（[RFC 9000](https://www.rfc-editor.org/rfc/rfc9000.html)）。
@@ -91,16 +92,16 @@ v5 新增直连控制帧（`42..52`）全部经已认证的控制 TLS 会话传�
 
 ### 撤权、挂起感知租约与重启占用恢复
 
-- **撤权**：禁用客户端、删除映射、通道配置变化或管理员强制断开时，Server 先取消待放行并停止续租，再发 `PeerDirectRevoke (51)` 通知两端立即关闭本地业务套接字与对端直连传输（[ADR-0009](../adr/0009-revoke-connections-on-channel-change.md)）。
-- **挂起感知单调时钟**：每端在发送首个 `PeerDirectReady` 前用包含系统挂起时间的单调时钟（Windows `TickCount64`、Linux `CLOCK_BOOTTIME`、macOS `CLOCK_MONOTONIC`）记录起点，首租与每次续租均以此校验本地期限；两端机器无需时钟同步。系统恢复后在任何 I/O 前作废已过期请求与租约；无法保证该语义的平台不声明直连能力。
+- **撤权**：禁用客户端、删除映射、通道配置变化或管理员强制断开时，Server 先取消待放行并停止续租，再发 `PeerDirectRevoke (51)` 通知两端立即关闭本地业务套接字与对端直连传输。Server 在两端都确认关闭或最后一份已发送租约的保守期限到达后释放连接配额。关闭审计持久化失败时单独重试。（[ADR-0009](../adr/0009-revoke-connections-on-channel-change.md)）
+- **挂起感知单调时钟**：每端在发送首个 `PeerDirectReady` 前用包含系统挂起时间的单调时钟（Windows `TickCount64`、Linux `CLOCK_BOOTTIME`、macOS `CLOCK_MONOTONIC`）记录起点，首租与每次续租均以此校验本地期限；两端机器无需时钟同步。系统恢复后在转发读取与写入之间复核期限，作废的租约不能被迟到续租恢复；无法保证该语义的平台不声明直连能力。
 - **SQLite 重启占用恢复**：Server 在首租签发前于同一事务写入起始审计与 `direct_lease_occupancy`（含实例 ID、连接 ID、客户端/会话、通道、占用额度与冻结的最大租期）。单实例 Server 重启后，在接纳共用额度的新连接前先重建全局/客户端/通道占用，并从新实例确认旧实例停止签发的本地单调时刻起保守等待每条记录的完整最大租期及误差裕量，到期后以 `server_restart_lease_expired` 幂等释放并写唯一结束审计。
-- **计量与界面**：直连由访问方在 `PeerDirectLeaseRenew (50)` 与 `PeerDirectClosed (52)` 中上报分方向累计字节并按 `reportSeq` 去重；末次上报至结束间的缺失字节标记为未知（不补零）。AdminWeb 与 AgentWeb 展示 `优先直连`、`直连 QUIC`、`直连 TCP` 与审计 `transportPath`（见[流量与审计设计](audit-and-traffic.md)）。
+- **计量与界面**：直连由访问方在 `PeerDirectLeaseRenew (50)` 与 `PeerDirectClosed (52)` 中上报分方向累计字节并按 `reportSeq` 去重；只有最终上报的序号更大且两方向计数均单调时，才将最终计数标为完整。其余情况保留最近的有效计数，并将缺失尾部标为未知。AdminWeb 与 AgentWeb 展示 `优先直连`、`直连 QUIC`、`直连 TCP` 与审计 `transportPath`（见[流量与审计设计](audit-and-traffic.md)）。
 
 ### 探测目的地白名单与跨会话预算
 
 发起探测的 Agent 在发出首个 UDP 探测或 TCP 连接前强制执行策略检查：
 
-- **目的地白名单**：仅接受 IP 字面量（先还原 IPv4 映射的 IPv6 地址）；拒绝规则优先，默认屏蔽未指定、回环、广播、组播、链路本地（含带作用域 IPv6）及本站排除端点。公网反射候选须经可信 STUN 服务将实际观测源端点与提交方控制会话及本次尝试关联；私网直连须命中站点独立配置的 `allowedCidrs`、`allowedPortRanges` 与 `allowedInterfaces`（网段重叠无法归属时跳过；对端上报信息不能扩大本地许可）。
+- **目的地白名单**：仅接受 IP 字面量（先还原 IPv4 映射的 IPv6 地址）；拒绝规则优先，默认屏蔽未指定、回环、广播、组播、链路本地（含带作用域 IPv6）及本站排除端点。STUN 客户端验证回复来源与事务标识。当前 Server 只转发与提交方控制连接观测 IP 相符的公网候选，控制与数据出口不同的情况可能回退；私网直连须命中站点独立配置的 `allowedCidrs`、`allowedPortRanges` 与 `allowedInterfaces`（网段重叠无法归属时跳过；对端上报信息不能扩大本地许可）。
 - **跨连接预算**：按已认证对端身份（`maxProbesPerMinutePerPeer` 默认 60、`maxConcurrentProbesPerPeer` 默认 8）与规范化目的 IP（`maxProbesPerMinutePerDestIp` 默认 30、`maxConcurrentProbesPerDestIp` 默认 4）跨连接扣减；更换 `connectionId`、重连或换端口不能重置预算。开始前即无合格候选时保持零探测并可由 Server 授权同模式中继（[RFC 6544 §12](https://www.rfc-editor.org/rfc/rfc6544.html#section-12)）。
 
 ## 5. 兼容性、实测边界与验收矩阵

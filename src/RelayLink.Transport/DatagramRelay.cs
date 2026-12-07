@@ -46,7 +46,7 @@ public static class DatagramRelay
 
     public static async Task RunAsync(Stream stream, Func<CancellationToken, ValueTask<byte[]>> receive,
         Func<byte[], CancellationToken, ValueTask> send, int idleSeconds, CancellationToken token,
-        Action<int>? toStream = null, Action<int>? fromStream = null, int writeTimeoutSeconds = 30)
+        Action<int>? toStream = null, Action<int>? fromStream = null, int writeTimeoutSeconds = 30, Action? ensureLeaseValid = null)
     {
         using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(idleSeconds));
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, idle.Token);
@@ -54,7 +54,9 @@ public static class DatagramRelay
         {
             while (true)
             {
+                ensureLeaseValid?.Invoke();
                 var data = await receive(lifetime.Token);
+                ensureLeaseValid?.Invoke();
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(writeTimeoutSeconds));
                 await WriteAsync(stream, data, timeout.Token);
@@ -66,7 +68,9 @@ public static class DatagramRelay
         {
             while (true)
             {
+                ensureLeaseValid?.Invoke();
                 var data = await ReadAsync(stream, lifetime.Token);
+                ensureLeaseValid?.Invoke();
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(writeTimeoutSeconds));
                 await send(data, timeout.Token);
@@ -83,9 +87,9 @@ public static class DatagramRelay
     }
 
     public static Task RunTargetAsync(Stream stream, UdpClient target, int idleSeconds, CancellationToken token,
-        Action<int>? toStream = null, Action<int>? fromStream = null) =>
+        Action<int>? toStream = null, Action<int>? fromStream = null, Action? ensureLeaseValid = null) =>
         RunAsync(stream, async ct => (await target.ReceiveAsync(ct)).Buffer,
-            async (data, ct) => { await target.SendAsync(data, ct); }, idleSeconds, token, toStream, fromStream);
+            async (data, ct) => { await target.SendAsync(data, ct); }, idleSeconds, token, toStream, fromStream, ensureLeaseValid: ensureLeaseValid);
 
     public static async Task<UdpClient> ConnectTargetAsync(string host, int port, CancellationToken token)
     {
@@ -109,12 +113,12 @@ public sealed class DatagramSession(IPEndPoint source, UdpClient listener) : IDi
     public CancellationToken Token => lifetime.Token;
     public bool Enqueue(byte[] payload) => queue.Writer.TryWrite(payload);
     public async Task RelayAsync(Stream stream, int idleSeconds, CancellationToken token, Action<int>? toTarget = null,
-        Action<int>? toCaller = null, int writeTimeoutSeconds = 30)
+        Action<int>? toCaller = null, int writeTimeoutSeconds = 30, Action? ensureLeaseValid = null)
     {
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token, Token);
         await DatagramRelay.RunAsync(stream, ct => queue.Reader.ReadAsync(ct),
             async (data, ct) => { await listener.SendAsync(data, Source, ct); },
-            idleSeconds, cancellation.Token, toTarget, toCaller, writeTimeoutSeconds);
+            idleSeconds, cancellation.Token, toTarget, toCaller, writeTimeoutSeconds, ensureLeaseValid);
     }
     public void Cancel() { try { lifetime.Cancel(); } catch (ObjectDisposedException) { } }
     public void Dispose()

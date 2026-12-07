@@ -10,7 +10,7 @@
 | `--entry <host:port>` | 显式指定自动化入口，覆盖自动发现。 |
 | `--dashboard-port <n>` | 本机 Agent 只读 API 端口，缺省 18081。 |
 | `--json` | 结构化输出。脚本与 agent 只能用这个。 |
-| `--dry-run` | 只做校验与计划展示，不提交任何变更。 |
+| `--dry-run` | 只做校验与计划展示。`changes` 可离线预览，无需已配对会话。 |
 | `--yes` / `-y` | 跳过交互确认。 |
 | `--wait` | 等待人工批准（受超时约束）。 |
 | `--timeout <s>` | 整体超时秒数。 |
@@ -45,7 +45,7 @@ relaylink server overview               # 聚合视图（server.read）
 relaylink server version                # 服务端版本（server.read）
 relaylink clients ls                    # 客户端列表（clients.read）
 relaylink channels ls <clientId>        # 通道列表（channels.read）
-relaylink mappings ls <clientId>        # 访问映射（mappings.read）
+relaylink mappings ls <clientId>        # 访问映射（mappings.read，仅支持 ls）
 relaylink changes ls                    # 变更申请列表（changes.read）
 relaylink changes get <id>              # 单条申请（changes.read）
 ```
@@ -54,10 +54,10 @@ relaylink changes get <id>              # 单条申请（changes.read）
 
 ```bash
 relaylink channels set <clientId> --channel <channelId> \
-  [--display-name <v>] [--tag <v>]... [--idempotency-key <uuid>]
+  [--display-name <v>] [--tag <标签>]... [--tags <逗号分隔标签>] [--idempotency-key <uuid>]
 ```
 
-直接生效并写审计。**不能**用它修改加密开关、审计模式、通道类型、目标地址；那些属于 C 类。
+直接生效并写审计。对于以连字符开头的值，可写成 `--tag=-值` 或 `--tag -值`；与已知选项同名的值须使用 `=` 写法。**不能**用它修改加密开关、审计模式、通道类型、目标地址；那些属于 C 类。
 
 ## 变更申请（C 类）
 

@@ -783,5 +783,48 @@
         ]
       }
     ]
+  },
+  "v0.1.0-rc.19": {
+    "title": "RelayLink v0.1.0-rc.19",
+    "intro": "This release completes remediation of the repository-wide code review (TST-017) and three follow-up review rounds, hardening P2P direct lease transactions and concurrency state machines, probe policies and native IPv6 support, legacy v5 snapshot compatibility, forward-compatible update manifests, lock-guarded automation patching, six-language SDK contract consistency, and cross-platform deployment permissions.",
+    "sections": [
+      {
+        "title": "Changes",
+        "items": [
+          "P2P direct transactional audit gate, state-machine hardening, and lease recovery: merged first-lease occupancy writes and `peer_connection_opened` audit logging into a single SQLite transaction gated by the shared 1024-item audit queue; added dual-peer first-lease acknowledgements before `Prepare`, atomic `TargetReady`/`Cancel`/`AuthFailed` transitions under the state lock, per-recipient ordering of `Start` before `Candidates`, immutable first valid `PeerDirectClosed` settlement, and unified initial `reportSeq` semantics; persisted renewals from both peers while scoping renewal write failures to the affected connection, retaining active quota upon revocation until peer close confirmation or conservative lease expiry, enforcing monotonic renewal sequence numbers and non-recoverable expiration on Agents, adding blocking write timeouts on direct TCP relays, and recovering/pruning `direct_lease_occupancy` deterministically on Server restart.",
+          "Probe policy precision, QUIC keepalives, plaintext TCP DoS defense, and native IPv6 direct: distinguished `null` (inherit) from `[]` (deny) in `PeerProbePolicy` with exact CIDR and port-range intersection, blocked IPv6 transition prefixes (`NAT64`/`6to4`/`Teredo`/`100::/64`) and resolved control server endpoints, and added inbound policy enforcement on plaintext TCP; enabled 20s `KeepAliveInterval` (with 120s `IdleTimeout`) and certificate validity window checks on QUIC, eliminated probe handoff receive races, switched STUN lookup to cancellable async DNS, balanced IPv4/IPv6 candidate selection before truncation, and retained bounded `Pong` replies during handshake; shared unauthenticated accept limits across plaintext TCP listeners with per-dial budget accounting, persisted probe budgets across control reconnects, and enforced STUN response source, TLV bounds, and observed control-IP matching for public candidates.",
+          "Wire compatibility and direct proof transcript strengthening: gated `PeerRoutingPolicy` serialization and snapshot cache keys by negotiated registration capability (treating `rc.18` direct-capable peers as supported), fixing permanent configuration hash mismatches for `rc.10`–`rc.17` v5 Agents when `preferDirect` is enabled; completed version gating across v5 control frames, fixed 32-byte nonces/proofs in direct auth, and negotiated length-prefixed proof transcripts bound to `MappingId`.",
+          "Forward-compatible update manifests and `:7444` transfer improvements: updated `GitHubReleaseClient.ParseManifest` to enforce unique filenames while ignoring unknown future asset entries in `SHA256SUMS` as long as all expected assets have valid digests; computed `AgentStatus` independently from the aligned version under `matchServer`; allowed active cancellation and slot release on claimed `:7444` update transfers, bounded concurrent cache re-verification tasks, and fixed Windows installer upgrade commands to copy readable configuration and state into a backup directory.",
+          "Lock-guarded automation patching and direct traffic visibility: merged `PATCH` fields and `channel.security` checks against the latest disk configuration inside `ConfigurationWriteLock`, rejecting null `tags` elements and short-circuiting no-op updates; isolated `IdempotencyCache` by `(GrantId, IdempotencyKey)` sharing in-flight tasks and real final outcomes; decoupled `Applying` structural changes from HTTP request cancellation with deterministic recovery; added direct traffic breakdown and live per-mapping path counts (`direct_quic`, `direct_tcp`, `relay`) across `TrafficHistoryService`, `AdminWeb`, and `AgentWeb`.",
+          "Six-language SDK conformance, CLI fixes, and SemVer website ordering: standardized `contract/errors.json` on seven lowercase `snake_case` data-plane codes and made all six SDKs return `configuration_drift` when `profileId` is omitted across ambiguous enabled entries (keeping Go port-0 candidate skipping and host/protocol error distinctions, Rust bounded HTTP reads/`checked_add`/deadline-shared DNS slot waiting/multi-address dialing, and TypeScript async `shutdownWrite` error propagation); tightened `RelayLink.Cli` `mappings` subcommands, offline `--dry-run`, and value-less flag rejection; unified SemVer 2.0 prerelease ordering across website build and tests.",
+          "Secret file permissions, deployment scripts, and CI hardening: added cross-platform link-safe directory/file validation and explicit protected ACLs for Agent configs, identities, and `.legacy` backups (`0700`/`0600` and systemd `UMask=0077`); unified Windows Server and Agent installer/upgrader scripts on dedicated-path validation, Administrator ownership, three-SID protected allowlists, and explicit UTF-8 JSON reading; defaulted `start-server-compose.ps1` to `10001:10001` under root and validated symlinks and private SQLite ownership before startup; split QUIC/plaintext integration cases and reduced the stalled update download test timeout to 1 second."
+        ]
+      },
+      {
+        "title": "Upgrade and compatibility",
+        "items": [
+          "Upgrade the Server before updating Agents. Protocol v5 capability negotiation keeps `rc.10`–`rc.17` v5 Agents and legacy v3/v4 relays compatible even when `preferDirect` is enabled on other channels, while channels remain `relayOnly` by default.",
+          "Windows service installers/upgraders and Docker Compose helper scripts enforce stricter dedicated-path, non-root `10001:10001`, link/reparse-point rejection, and private SQLite directory ownership checks; migrate any group-writable mount directories or inherited ACL configurations to dedicated private locations before restarting.",
+          "Windows Agent installers and macOS Agent archives remain unsigned and unnotarized; verify `SHA256SUMS` before applying upgrades."
+        ]
+      },
+      {
+        "title": "Verification scope",
+        "items": [
+          "Local Release verification passed 440/440 unit tests (0 warnings, 0 errors), 3/3 C# SDK conformance tests, 140/140 Peer TLS integration tests with 1 host-dependent skip (native IPv6 loopback QUIC passed; only the non-loopback scope-less IPv6 plaintext test skipped for lack of a matching host address), AdminWeb 21/21, AgentWeb 9/9, static website generation (96 pages across 19 releases per locale) 8/8, all six language SDK suites (TypeScript 3, Python 3, Go 6 + `go vet`, Rust 7, Java 6 checks), and Windows PowerShell 5.1/7 deployment preflight fixtures.",
+          "Cross-platform CI validation and the nine final release assets are governed by the GitHub Actions `CI` and `Release` runs triggered on this tag commit.",
+          "Live elevated Windows service registration/upgrades, live Linux Docker Compose container runs, bare-metal macOS `launchd` acceptance, and dual-host non-loopback native IPv6 WAN traversal remain outside automated verification and require target-environment acceptance."
+        ]
+      },
+      {
+        "title": "Release assets",
+        "items": [
+          "Self-contained Server archives for Linux x64 and Windows x64.",
+          "Self-contained Agent archives for Linux x64, Intel macOS, and Apple Silicon macOS.",
+          "Windows x64 Agent program archives and unsigned installers for both self-contained and framework-dependent builds.",
+          "`SHA256SUMS` lists the SHA-256 digests for all nine downloads."
+        ]
+      }
+    ]
   }
 }
